@@ -6,6 +6,7 @@ import {
   ListTodo,
   type LucideIcon,
   PencilLine,
+  ScanLine,
   Settings,
   Sparkles,
 } from 'lucide-react';
@@ -30,6 +31,13 @@ export const SIDEBAR_NAV_ITEMS: readonly NavItem[] = [
     labelKey: 'sidebar.dashboard',
     href: '/dashboard',
     icon: LayoutDashboard,
+    enabled: true,
+  },
+  {
+    id: 'mvp',
+    labelKey: 'sidebar.mvp',
+    href: '/mvp',
+    icon: ScanLine,
     enabled: true,
   },
   {

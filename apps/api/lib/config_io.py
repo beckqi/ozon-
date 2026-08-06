@@ -20,12 +20,17 @@ Lock semantics:
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import logging
 import os
 import time
 from pathlib import Path
+
+try:  # pragma: no cover - platform branch
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+    import msvcrt
 
 logger = logging.getLogger(__name__)
 
@@ -139,15 +144,47 @@ def _acquire_exclusive_lock(fd: int, path: Path) -> None:
     deadline = time.monotonic() + _LOCK_TIMEOUT_S
     while True:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             return
-        except BlockingIOError:
+        except (BlockingIOError, OSError):
             pass
         if time.monotonic() >= deadline:
             raise ConfigLockTimeoutError(
                 f"Could not acquire LOCK_EX on {path} within {_LOCK_TIMEOUT_S}s"
             )
         time.sleep(_LOCK_SLEEP_S)
+
+
+def _acquire_shared_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return
+    # msvcrt provides a non-blocking read lock.  Poll just like the writer so
+    # Windows development has the same bounded-wait behaviour as POSIX.
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    while True:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBRLCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise ConfigLockTimeoutError(
+                    f"Could not acquire shared config lock within {_LOCK_TIMEOUT_S}s"
+                ) from None
+            time.sleep(_LOCK_SLEEP_S)
+
+
+def _release_lock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -158,12 +195,12 @@ def read(path: Path) -> tuple[str, str]:
     """
     Acquire LOCK_SH, read file, return (content, sha256_checksum).
     """
-    with open(path) as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+    with open(path, encoding="utf-8") as fh:
+        _acquire_shared_lock(fh.fileno())
         try:
             content = fh.read()
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            _release_lock(fh.fileno())
     checksum = _sha256(content)
     return content, checksum
 
@@ -192,7 +229,7 @@ def write(path: Path, expected_checksum: str, new_content: str) -> tuple[str, in
     inode_before = stat_before.st_ino if stat_before else None
 
     # Step 3: open and acquire LOCK_EX
-    with open(path, "r+") as fh:
+    with open(path, "r+", encoding="utf-8") as fh:
         fd = fh.fileno()
 
         # Write our PID to sentinel so others can detect us
@@ -231,7 +268,7 @@ def write(path: Path, expected_checksum: str, new_content: str) -> tuple[str, in
 
         finally:
             _remove_sentinel(sentinel)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            _release_lock(fd)
 
     new_checksum = _sha256(new_content)
     return new_checksum, 200

@@ -1,0 +1,280 @@
+export type MvpJobStatus = 'queued' | 'pending' | 'running' | 'succeeded' | 'ready' | 'failed';
+
+export type MvpJobStage =
+  | 'upload'
+  | 'ocr'
+  | 'segment'
+  | 'generate'
+  | 'compose'
+  | 'quality'
+  | 'complete';
+
+export interface MvpGenerateInput {
+  image: File;
+  apiKey: string;
+  prompt: string;
+  style: 'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion';
+  angle: 'original' | 'slight-left' | 'slight-right' | 'top-down';
+  fidelity: 'strict' | 'balanced' | 'creative';
+  resolution?: '1K' | '2K' | '4K';
+  quality?: 'low' | 'medium' | 'high';
+  count: number;
+}
+
+export interface MvpOcrSnapshot {
+  status: 'pending' | 'ready' | 'empty' | 'unavailable';
+  texts: string[];
+}
+
+export interface MvpQualityScore {
+  index: number;
+  overall: number;
+  product_similarity: number;
+  color_consistency: number;
+  visual_change: number;
+  text_accuracy: number | null;
+  decision: 'pass' | 'review' | 'replace';
+  notes: string[];
+}
+
+export interface MvpJobSnapshot {
+  job_id: string;
+  status: MvpJobStatus;
+  progress: number;
+  stage: MvpJobStage;
+  source_url: string | null;
+  output_url: string | null;
+  output_urls: string[];
+  count: number;
+  ocr: MvpOcrSnapshot;
+  quality_scores: MvpQualityScore[];
+  identity_lock: boolean;
+  error: string | null;
+}
+
+interface MvpJobCreated {
+  job_id: string;
+  status: MvpJobStatus;
+}
+
+const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8000';
+
+const STAGE_ALIASES: Record<string, MvpJobStage> = {
+  upload: 'upload',
+  uploaded: 'upload',
+  preparing: 'ocr',
+  analyze: 'ocr',
+  analysing: 'ocr',
+  analyzing: 'ocr',
+  ocr: 'ocr',
+  extract: 'ocr',
+  mask: 'segment',
+  masking: 'segment',
+  segment: 'segment',
+  segmentation: 'segment',
+  generate: 'generate',
+  generating: 'generate',
+  image_generation: 'generate',
+  render: 'compose',
+  rendering: 'compose',
+  compose: 'compose',
+  compositing: 'compose',
+  qa: 'quality',
+  quality: 'quality',
+  quality_check: 'quality',
+  saving: 'quality',
+  failed: 'quality',
+  complete: 'complete',
+  completed: 'complete',
+  done: 'complete',
+};
+
+const STAGE_PROGRESS: Record<MvpJobStage, number> = {
+  upload: 6,
+  ocr: 18,
+  segment: 34,
+  generate: 58,
+  compose: 78,
+  quality: 92,
+  complete: 100,
+};
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function normalizeStatus(value: unknown): MvpJobStatus {
+  if (
+    value === 'succeeded' ||
+    value === 'success' ||
+    value === 'complete' ||
+    value === 'completed'
+  ) {
+    return 'succeeded';
+  }
+  if (value === 'ready') return 'ready';
+  if (value === 'failed' || value === 'error') return 'failed';
+  if (value === 'running' || value === 'processing') return 'running';
+  if (value === 'pending') return 'pending';
+  return 'queued';
+}
+
+function normalizeStage(value: unknown, status: MvpJobStatus): MvpJobStage {
+  if (status === 'succeeded' || status === 'ready') return 'complete';
+  const key =
+    asString(value)
+      ?.toLowerCase()
+      .replace(/[\s-]+/g, '_') ?? '';
+  return STAGE_ALIASES[key] ?? 'upload';
+}
+
+function normalizeProgress(value: unknown, stage: MvpJobStage, status: MvpJobStatus): number {
+  if (status === 'succeeded' || status === 'ready') return 100;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return STAGE_PROGRESS[stage];
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function resolveImageUrl(value: unknown): string | null {
+  const url = asString(value);
+  if (!url) return null;
+  if (url.startsWith('/api/')) return `${baseUrl}${url}`;
+  return url;
+}
+
+function resolveImageUrls(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(resolveImageUrl).filter((url): url is string => Boolean(url));
+}
+
+function asNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(100, Math.round(value)))
+    : fallback;
+}
+
+function normalizeOcr(value: unknown): MvpOcrSnapshot {
+  const record = asRecord(value);
+  const rawStatus = asString(record.status);
+  const status =
+    rawStatus === 'ready' || rawStatus === 'empty' || rawStatus === 'unavailable'
+      ? rawStatus
+      : 'pending';
+  const texts = Array.isArray(record.texts)
+    ? record.texts.filter(
+        (item): item is string => typeof item === 'string' && Boolean(item.trim())
+      )
+    : [];
+  return { status, texts };
+}
+
+function normalizeQualityScores(value: unknown): MvpQualityScore[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item, position) => {
+    const record = asRecord(item);
+    const rawDecision = asString(record.decision);
+    const decision = rawDecision === 'pass' || rawDecision === 'replace' ? rawDecision : 'review';
+    return {
+      index:
+        typeof record.index === 'number' && Number.isFinite(record.index)
+          ? Math.max(1, Math.round(record.index))
+          : position + 1,
+      overall: asNumber(record.overall),
+      product_similarity: asNumber(record.product_similarity),
+      color_consistency: asNumber(record.color_consistency),
+      visual_change: asNumber(record.visual_change),
+      text_accuracy:
+        typeof record.text_accuracy === 'number' && Number.isFinite(record.text_accuracy)
+          ? asNumber(record.text_accuracy)
+          : null,
+      decision,
+      notes: Array.isArray(record.notes)
+        ? record.notes.filter(
+            (note): note is string => typeof note === 'string' && Boolean(note.trim())
+          )
+        : [],
+    };
+  });
+}
+
+async function readJsonOrThrow(response: Response, label: string): Promise<unknown> {
+  if (response.ok) return response.json();
+
+  let detail = `${response.status}`;
+  try {
+    const body = asRecord(await response.json());
+    detail = asString(body.detail) ?? asString(body.message) ?? asString(body.error) ?? detail;
+  } catch {
+    // Keep the HTTP status when the response is not JSON.
+  }
+  throw new Error(`${label}: ${detail}`);
+}
+
+export async function createMvpJob(
+  input: MvpGenerateInput,
+  signal?: AbortSignal
+): Promise<MvpJobCreated> {
+  const form = new FormData();
+  form.append('image', input.image, input.image.name);
+  form.append('api_key', input.apiKey);
+  form.append('prompt', input.prompt);
+  form.append('style', input.style);
+  form.append('angle', input.angle);
+  form.append('fidelity', input.fidelity);
+  form.append('resolution', input.resolution ?? '2K');
+  form.append('quality', input.quality ?? 'medium');
+  form.append('count', String(Math.max(1, Math.min(10, Math.round(input.count)))));
+
+  const response = await fetch(`${baseUrl}/api/mvp/generate`, {
+    method: 'POST',
+    body: form,
+    signal,
+  });
+  const body = asRecord(await readJsonOrThrow(response, '创建试洗任务失败'));
+  const jobId = asString(body.job_id);
+  if (!jobId) throw new Error('创建试洗任务失败：服务端未返回 job_id');
+
+  return {
+    job_id: jobId,
+    status: normalizeStatus(body.status),
+  };
+}
+
+export async function fetchMvpJob(jobId: string, signal?: AbortSignal): Promise<MvpJobSnapshot> {
+  const response = await fetch(`${baseUrl}/api/mvp/jobs/${encodeURIComponent(jobId)}`, {
+    cache: 'no-store',
+    signal,
+  });
+  const body = asRecord(await readJsonOrThrow(response, '读取试洗进度失败'));
+  const status = normalizeStatus(body.status);
+  const stage = normalizeStage(body.stage, status);
+  const outputUrls = resolveImageUrls(body.output_urls);
+  const outputUrl = resolveImageUrl(body.output_url) ?? outputUrls[0] ?? null;
+
+  return {
+    job_id: asString(body.job_id) ?? jobId,
+    status,
+    progress: normalizeProgress(body.progress, stage, status),
+    stage,
+    source_url: resolveImageUrl(body.source_url),
+    output_url: outputUrl,
+    output_urls: outputUrls.length > 0 ? outputUrls : outputUrl ? [outputUrl] : [],
+    count:
+      typeof body.count === 'number' && Number.isFinite(body.count)
+        ? Math.max(1, Math.min(10, Math.round(body.count)))
+        : 1,
+    ocr: normalizeOcr(body.ocr),
+    quality_scores: normalizeQualityScores(body.quality_scores),
+    identity_lock: body.identity_lock === true,
+    error: asString(body.error) ?? asString(body.error_message),
+  };
+}
+
+export function isMvpJobTerminal(status: MvpJobStatus): boolean {
+  return status === 'succeeded' || status === 'ready' || status === 'failed';
+}

@@ -1,0 +1,952 @@
+"""Minimal single-image LingkeAI generation flow.
+
+The MVP deliberately keeps the caller supplied API key in memory only.  It is
+captured by the generation task for the lifetime of that request and is never
+written to the database, config files, job snapshots, or logs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel
+
+from apps.api.lib.generation_jobs import imagegen_output_dir
+from services.editor.image_quality import ImageQualityResult, score_generated_image
+from services.providers._http import make_session
+from services.providers.image_generation import UniversalImageGenerationAdapter
+
+router = APIRouter(prefix="/api/mvp", tags=["mvp"])
+
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 40_000_000
+_LINKAI_BASE_URL = "https://api.lk888.ai/api"
+_MODEL = "gpt-image-2"
+_MAX_RUNNING_JOBS = 2
+
+MvpJobStatus = Literal["queued", "running", "succeeded", "failed"]
+MvpOcrStatus = Literal["pending", "ready", "empty", "unavailable"]
+
+
+@dataclass(slots=True)
+class _MvpJob:
+    job_id: str
+    status: MvpJobStatus
+    progress: int
+    stage: str
+    stage_label: str
+    source_path: Path
+    source_mime: str
+    prompt: str
+    style: str
+    angle: str
+    fidelity: str
+    created_at: str
+    count: int
+    output_paths: list[Path] = field(default_factory=list)
+    recognized_texts: list[str] = field(default_factory=list)
+    ocr_status: MvpOcrStatus = "pending"
+    quality_scores: list[ImageQualityResult] = field(default_factory=list)
+    error_message: str | None = None
+
+
+class MvpOcrOut(BaseModel):
+    status: MvpOcrStatus
+    texts: list[str]
+
+
+class MvpQualityOut(BaseModel):
+    index: int
+    overall: int
+    product_similarity: int
+    color_consistency: int
+    visual_change: int
+    text_accuracy: int | None
+    decision: Literal["pass", "review", "replace"]
+    notes: list[str]
+
+
+class MvpJobOut(BaseModel):
+    job_id: str
+    status: MvpJobStatus
+    progress: int
+    stage: str
+    stage_label: str
+    source_url: str
+    output_url: str | None
+    output_urls: list[str]
+    ocr: MvpOcrOut
+    quality_scores: list[MvpQualityOut]
+    identity_lock: bool
+    error_message: str | None
+    effective_prompt: str
+    style: str
+    angle: str
+    fidelity: str
+    count: int
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class _LingkePreflight:
+    pixel_size: str
+    balance: float | None
+    generation_mode: Literal["edit", "media"]
+    declared_params: frozenset[str]
+
+
+class _LingkeApiError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+
+
+_JOBS: dict[str, _MvpJob] = {}
+_TASKS: dict[str, asyncio.Task[None]] = {}
+_RUNNING_LIMIT = asyncio.Semaphore(_MAX_RUNNING_JOBS)
+
+_STYLE_PROMPTS = {
+    "clean-studio": "干净高级的电商摄影棚风格，柔和但有层次的商业布光，背景简洁，主体突出",
+    "premium-color": "与商品主色协调的高级色块背景，现代电商海报构图，克制而精致",
+    "lifestyle": "真实自然的轻场景陈列，环境服务于商品，不加入抢眼或无关道具",
+    "promotion": "有促销氛围的拼多多主图构图，视觉有冲击力，但保持清楚、可信和不过度拥挤",
+}
+
+_ANGLE_PROMPTS = {
+    "original": "严格保持参考图中的商品朝向、透视和摆放角度",
+    "slight-left": "仅在信息充分时将商品轻微向左转约 5 至 10 度；不得虚构看不到的结构",
+    "slight-right": "仅在信息充分时将商品轻微向右转约 5 至 10 度；不得虚构看不到的结构",
+    "top-down": "仅在参考图足以支持时采用轻微俯拍视角；否则保持原角度，禁止猜测商品背面或内部",
+}
+
+_FIDELITY_PROMPTS = {
+    "strict": "最高保真：商品本体原则上不重画，只改背景、灯光、留白和外围排版",
+    "balanced": "高保真：允许轻微优化光影和透视，但商品结构、包装、颜色、数量与标签必须一致",
+    "creative": (
+        "创意构图：可明显改造场景和氛围，但商品身份、结构、包装、颜色、数量与标签仍必须一致"
+    ),
+}
+
+_MIME_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+
+
+def _job_out(job: _MvpJob) -> MvpJobOut:
+    output_urls = [
+        f"/api/mvp/jobs/{job.job_id}/outputs/{index}"
+        for index in range(1, len(job.output_paths) + 1)
+    ]
+    return MvpJobOut(
+        job_id=job.job_id,
+        status=job.status,
+        progress=job.progress,
+        stage=job.stage,
+        stage_label=job.stage_label,
+        source_url=f"/api/mvp/jobs/{job.job_id}/source",
+        output_url=output_urls[0] if output_urls else None,
+        output_urls=output_urls,
+        ocr=MvpOcrOut(status=job.ocr_status, texts=job.recognized_texts),
+        quality_scores=[
+            MvpQualityOut(
+                index=index,
+                overall=score.overall,
+                product_similarity=score.product_similarity,
+                color_consistency=score.color_consistency,
+                visual_change=score.visual_change,
+                text_accuracy=score.text_accuracy,
+                decision=score.decision,
+                notes=list(score.notes),
+            )
+            for index, score in enumerate(job.quality_scores, start=1)
+        ],
+        identity_lock=True,
+        error_message=job.error_message,
+        effective_prompt=job.prompt,
+        style=job.style,
+        angle=job.angle,
+        fidelity=job.fidelity,
+        count=job.count,
+        created_at=job.created_at,
+    )
+
+
+def _detect_texts_safely(image_bytes: bytes) -> tuple[MvpOcrStatus, list[str]]:
+    """Run optional local OCR without making image generation depend on it."""
+
+    from services.editor.ocr import OcrUnavailableError, detect_text_boxes
+
+    try:
+        boxes = detect_text_boxes(image_bytes)
+    except (OcrUnavailableError, ModuleNotFoundError):
+        return "unavailable", []
+    except Exception:  # noqa: BLE001 - OCR is an optional best-effort enhancement
+        return "unavailable", []
+
+    texts: list[str] = []
+    seen: set[str] = set()
+    for box in boxes:
+        text = box.text.strip()
+        if not text or box.confidence < 0.45 or text in seen:
+            continue
+        seen.add(text)
+        texts.append(text)
+        if len(texts) >= 30:
+            break
+    return ("ready" if texts else "empty"), texts
+
+
+def _append_ocr_guard(prompt: str, texts: list[str]) -> str:
+    if not texts:
+        return prompt
+    protected = "；".join(texts)
+    return (
+        f"{prompt}\nOCR 识别出的受保护原文：{protected}\n"
+        "这些文字只允许保持原样或从画面中移除，不得错写、改写或编造近似文字。"
+    )
+
+
+def _build_prompt(
+    *, user_prompt: str, style: str, angle: str, fidelity: str
+) -> str:
+    custom = user_prompt.strip()
+    lines = [
+        "请基于输入的真实商品主图，重新设计一张 1:1 的拼多多商品主图。",
+        _STYLE_PROMPTS[style],
+        _ANGLE_PROMPTS[angle],
+        _FIDELITY_PROMPTS[fidelity],
+        (
+            "商品保护规则：输入图是唯一事实来源。必须保留同一商品的轮廓、材质、包装、品牌、"
+            "型号、规格、颜色、配件和数量；不得新增、删减、替换或重新设计商品。"
+        ),
+        (
+            "文案规则：识别并保留图中可辨认的品牌、型号、规格、价格、数量和卖点，文字内容不得"
+            "改写或杜撰；可以优化外围文案的字体、层级和位置。商品包装上的文字和标志必须保持原样。"
+        ),
+        (
+            "画面规则：主体清楚、边缘自然、光影统一、背景与商品协调，适合移动端缩略图；不要水印、"
+            "不要无关商品、不要虚构功能、不要加入未经要求的价格或促销承诺。"
+        ),
+    ]
+    if custom:
+        lines.append(f"用户补充要求：{custom}")
+    lines.append("如补充要求与商品保护规则冲突，以商品保护规则为准。只输出最终成品图。")
+    return "\n".join(lines)
+
+
+def _validate_choice(value: str, choices: dict[str, str], field_name: str) -> str:
+    normalized = value.strip()
+    if normalized not in choices:
+        raise HTTPException(
+            status_code=422,
+            detail=f"unsupported {field_name}: {normalized}",
+        )
+    return normalized
+
+
+def _inspect_image(image_bytes: bytes, declared_mime: str | None) -> tuple[str, str]:
+    if not image_bytes:
+        raise HTTPException(status_code=422, detail="请选择一张商品图片")
+    if len(image_bytes) > _MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="图片不能超过 10 MiB")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            width, height = image.size
+            image_format = str(image.format or "").upper()
+            image.verify()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(status_code=415, detail="仅支持有效的 PNG、JPEG 或 WebP 图片") from exc
+    if width * height > _MAX_IMAGE_PIXELS:
+        raise HTTPException(status_code=413, detail="图片像素过大，请压缩后重试")
+    detected = {
+        "PNG": "image/png",
+        "JPEG": "image/jpeg",
+        "WEBP": "image/webp",
+    }.get(image_format)
+    if detected is None:
+        raise HTTPException(status_code=415, detail="仅支持 PNG、JPEG 或 WebP 图片")
+    if declared_mime and declared_mime.lower() not in {
+        detected,
+        "application/octet-stream",
+    }:
+        raise HTTPException(status_code=415, detail="图片格式与文件内容不一致")
+    return detected, _MIME_EXTENSIONS[detected]
+
+
+def _normalise_api_key(value: str) -> str:
+    clean = value.strip()
+    if clean[:7].lower() == "bearer ":
+        clean = clean[7:].strip()
+    return clean
+
+
+def _scrub_secret_text(value: str) -> str:
+    scrubbed = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [已隐藏]", value)
+    return re.sub(r"(?:sk-|lk-)[A-Za-z0-9_-]{8,}", "[已隐藏]", scrubbed)
+
+
+def _walk_values(payload: Any) -> list[Any]:
+    values: list[Any] = []
+    if isinstance(payload, dict):
+        for value in payload.values():
+            values.append(value)
+            values.extend(_walk_values(value))
+    elif isinstance(payload, list):
+        for value in payload:
+            values.append(value)
+            values.extend(_walk_values(value))
+    return values
+
+
+def _first_named_value(payload: Any, names: set[str]) -> Any:
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if str(key).lower() in names:
+                return value
+        for value in payload.values():
+            found = _first_named_value(value, names)
+            if found is not None:
+                return found
+    elif isinstance(payload, list):
+        for value in payload:
+            found = _first_named_value(value, names)
+            if found is not None:
+                return found
+    return None
+
+
+def _lingke_error_from_response(response: Any, endpoint: str) -> _LingkeApiError:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    code = _first_named_value(payload, {"code", "type", "error_code"})
+    detail = _first_named_value(payload, {"message", "msg", "detail"})
+    safe_detail = _scrub_secret_text(
+        str(detail or response.reason_phrase or "请求失败")
+    )[:240]
+    return _LingkeApiError(
+        f"LingkeAI {endpoint} HTTP {response.status_code}: {safe_detail}",
+        status_code=int(response.status_code),
+        error_code=str(code) if code is not None else None,
+    )
+
+
+def _lingke_get_json(
+    client: Any,
+    endpoint: str,
+    api_key: str,
+    *,
+    params: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    response = client.get(
+        f"{_LINKAI_BASE_URL}{endpoint}",
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+        params=params,
+    )
+    if response.status_code >= 400:
+        raise _lingke_error_from_response(response, endpoint)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise _LingkeApiError(f"LingkeAI {endpoint} 返回了非 JSON 数据") from exc
+    if not isinstance(payload, dict):
+        raise _LingkeApiError(f"LingkeAI {endpoint} 返回格式异常")
+    logical_code = payload.get("code")
+    if isinstance(logical_code, int) and logical_code not in {0, 200}:
+        detail = _first_named_value(payload, {"message", "msg", "detail"})
+        raise _LingkeApiError(
+            f"LingkeAI {endpoint}: {detail or logical_code}",
+            status_code=logical_code if 400 <= logical_code <= 599 else None,
+            error_code=str(logical_code),
+        )
+    return payload
+
+
+def _lingke_post_json(
+    client: Any,
+    endpoint: str,
+    api_key: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    response = client.post(
+        f"{_LINKAI_BASE_URL}{endpoint}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+    )
+    if response.status_code >= 400:
+        raise _lingke_error_from_response(response, endpoint)
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise _LingkeApiError(f"LingkeAI {endpoint} 返回了非 JSON 数据") from exc
+    if not isinstance(result, dict):
+        raise _LingkeApiError(f"LingkeAI {endpoint} 返回格式异常")
+    logical_code = result.get("code")
+    if isinstance(logical_code, int) and logical_code not in {0, 200}:
+        detail = _first_named_value(result, {"message", "msg", "detail"})
+        raise _LingkeApiError(
+            f"LingkeAI {endpoint}: {detail or logical_code}",
+            status_code=logical_code if 400 <= logical_code <= 599 else None,
+            error_code=str(logical_code),
+        )
+    return result
+
+
+def _square_sizes(payload: dict[str, Any]) -> set[str]:
+    sizes: set[str] = set()
+    all_values = [payload, *_walk_values(payload)]
+    for value in all_values:
+        if not isinstance(value, str):
+            continue
+        for width, height in re.findall(r"(?<!\d)(\d{3,5})x(\d{3,5})(?!\d)", value):
+            if width == height:
+                sizes.add(f"{width}x{height}")
+    return sizes
+
+
+def _select_square_size(
+    model_payload: dict[str, Any], guide_payload: dict[str, Any], resolution: str
+) -> str:
+    # Model-detail values are authoritative.  The global guide can contain
+    # examples for unrelated models, so consult it only when the model payload
+    # does not expose any square size.
+    sizes = _square_sizes(model_payload) or _square_sizes(guide_payload)
+    if not sizes:
+        return "1024x1024"
+    target = {"1K": 1024, "2K": 2048, "4K": 4096}[resolution]
+    return min(
+        sizes,
+        key=lambda size: (
+            abs(int(size.split("x", 1)[0]) - target),
+            -int(size.split("x", 1)[0]),
+        ),
+    )
+
+
+def _declared_model_params(model_payload: dict[str, Any]) -> frozenset[str]:
+    supported = {
+        "prompt",
+        "size",
+        "quality",
+        "images",
+        "image",
+        "image_url",
+        "input_image",
+    }
+    declared: set[str] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized_key = str(key).strip().lower()
+                if normalized_key in supported:
+                    declared.add(normalized_key)
+                if normalized_key in {"name", "key", "field", "param"} and isinstance(
+                    child, str
+                ):
+                    normalized_value = child.strip().lower()
+                    if normalized_value in supported:
+                        declared.add(normalized_value)
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(model_payload)
+    return frozenset(declared)
+
+
+def _preflight_lingke_sync(*, api_key: str, resolution: str) -> _LingkePreflight:
+    with make_session(timeout=60.0, max_retries=1) as client:
+        skills = _lingke_get_json(client, "/v1/skills", api_key)
+        guide = _lingke_get_json(client, "/v1/skills/guide", api_key)
+        model = _lingke_get_json(client, f"/v1/skills/models/{_MODEL}", api_key)
+        balance_payload = _lingke_get_json(client, "/v1/skills/balance", api_key)
+
+    contract_text = json.dumps(
+        {"skills": skills, "guide": guide}, ensure_ascii=False
+    ).lower()
+    has_edit_generation = "images/edits" in contract_text
+    has_media_generation = "media/generate" in contract_text
+    generation_mode: Literal["edit", "media"]
+    if has_edit_generation:
+        generation_mode = "edit"
+    elif has_media_generation:
+        generation_mode = "media"
+    else:
+        # Local reference images need multipart upload.  The cached Lingke
+        # guide documents /v1/images/edits for this model even when the compact
+        # skills response omits route strings.
+        generation_mode = "edit"
+
+    availability = _first_named_value(model, {"available", "enabled"})
+    if availability is False:
+        raise _LingkeApiError(
+            "当前 Key 没有 gpt-image-2 模型渠道权限",
+            status_code=403,
+            error_code="model_unavailable",
+        )
+
+    raw_balance = _first_named_value(
+        balance_payload,
+        {"balance", "remaining_balance", "remaining", "quota"},
+    )
+    balance = float(raw_balance) if isinstance(raw_balance, (int, float)) else None
+    if balance is not None and balance <= 0:
+        raise _LingkeApiError(
+            "灵客 AI 账户余额不足",
+            status_code=402,
+            error_code="insufficient_balance",
+        )
+    return _LingkePreflight(
+        pixel_size=_select_square_size(model, guide, resolution),
+        balance=balance,
+        generation_mode=generation_mode,
+        declared_params=_declared_model_params(model),
+    )
+
+
+def _friendly_error(exc: Exception) -> str:
+    message = str(exc)
+    lowered = message.lower()
+    status_code = getattr(exc, "status_code", None)
+    error_code = str(getattr(exc, "error_code", "") or "").lower()
+    if status_code == 401 or "http 401" in lowered:
+        return "灵客 AI 未通过鉴权：请检查 Key，仅填写 Key 本体，不要带 Bearer 前缀"
+    if status_code == 403 or "http 403" in lowered:
+        return "Key 已被识别，但当前没有 gpt-image-2 渠道权限，请在灵客后台检查模型权限"
+    if status_code == 402 or "insufficient_balance" in error_code or "http 402" in lowered:
+        return "灵客 AI 账户额度不足，请充值后重试"
+    if status_code == 400 or "http 400" in lowered:
+        detail = _scrub_secret_text(message)
+        return f"灵客 AI 参数错误：{detail[:300]}"
+    if status_code == 409 or "http 409" in lowered:
+        return "图片或提示词未通过灵客 AI 内容审核，请调整后重试"
+    if status_code == 429 or "http 429" in lowered:
+        return "灵客 AI 请求过于频繁，请稍后重试"
+    if (isinstance(status_code, int) and status_code >= 500) or re.search(r"http 5\d\d", lowered):
+        return "灵客 AI 当前繁忙，请稍后重试"
+    # Defence in depth: do not let a provider echo a credential-like token to UI.
+    scrubbed = _scrub_secret_text(message)
+    return (scrubbed or "生成失败，请稍后重试")[:400]
+
+
+def _generate_linkai_sync(
+    *,
+    api_key: str,
+    image_bytes: bytes,
+    image_mime: str,
+    prompt: str,
+    pixel_size: str,
+    quality: str,
+    generation_mode: Literal["edit", "media"],
+    declared_params: frozenset[str],
+) -> bytes:
+    if generation_mode == "media":
+        try:
+            return _generate_lingke_media_sync(
+                api_key=api_key,
+                image_bytes=image_bytes,
+                image_mime=image_mime,
+                prompt=prompt,
+                pixel_size=pixel_size,
+                quality=quality,
+                declared_params=declared_params,
+            )
+        except _LingkeApiError as exc:
+            if exc.status_code != 400:
+                raise
+            if pixel_size != "1024x1024":
+                try:
+                    return _generate_lingke_media_sync(
+                        api_key=api_key,
+                        image_bytes=image_bytes,
+                        image_mime=image_mime,
+                        prompt=prompt,
+                        pixel_size="1024x1024",
+                        quality=quality,
+                        declared_params=declared_params,
+                    )
+                except _LingkeApiError as retry_exc:
+                    if retry_exc.status_code != 400:
+                        raise
+            pixel_size = "1024x1024"
+
+    return _generate_lingke_edit_sync(
+        api_key=api_key,
+        image_bytes=image_bytes,
+        image_mime=image_mime,
+        prompt=prompt,
+        pixel_size=pixel_size,
+        quality=quality,
+    )
+
+
+def _generate_lingke_edit_sync(
+    *,
+    api_key: str,
+    image_bytes: bytes,
+    image_mime: str,
+    prompt: str,
+    pixel_size: str,
+    quality: str,
+) -> bytes:
+    adapter = UniversalImageGenerationAdapter(
+        base_url=_LINKAI_BASE_URL,
+        api_key_env="LINKAI_API_KEY",
+        api_key=api_key,
+        model=_MODEL,
+        role="image",
+        adapter="openai",
+        provider_alias="lingke-mvp-edit",
+        timeout=360.0,
+        max_retry_attempts=1,
+        extra={"quality": quality, "response_format": "url"},
+    )
+    response = adapter.generate(
+        prompt,
+        size=pixel_size,
+        n=1,
+        reference_images=[(image_bytes, image_mime)],
+        aspect_ratio="1:1",
+    )
+    if not response.images:
+        raise RuntimeError("灵客 AI 没有返回图片")
+    return bytes(response.images[0])
+
+
+def _generate_lingke_media_sync(
+    *,
+    api_key: str,
+    image_bytes: bytes,
+    image_mime: str,
+    prompt: str,
+    pixel_size: str,
+    quality: str,
+    declared_params: frozenset[str],
+) -> bytes:
+    image_data = base64.b64encode(image_bytes).decode("ascii")
+    model_params: dict[str, Any] = {
+        "prompt": prompt,
+        "size": pixel_size,
+    }
+    if not declared_params or "quality" in declared_params:
+        model_params["quality"] = quality
+    image_value = f"data:{image_mime};base64,{image_data}"
+    if "image" in declared_params and "images" not in declared_params:
+        model_params["image"] = image_value
+    elif "image_url" in declared_params and "images" not in declared_params:
+        model_params["image_url"] = image_value
+    elif "input_image" in declared_params and "images" not in declared_params:
+        model_params["input_image"] = image_value
+    else:
+        model_params["images"] = [image_value]
+    payload = {
+        "model": _MODEL,
+        "params": model_params,
+    }
+    deadline = time.monotonic() + 360.0
+    with make_session(timeout=360.0, max_retries=0) as client:
+        submitted = _lingke_post_json(
+            client,
+            "/v1/media/generate",
+            api_key,
+            payload,
+        )
+        task_id = _first_named_value(submitted, {"task_id"})
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise _LingkeApiError("灵客 AI 媒体任务没有返回 task_id")
+
+        while True:
+            task = _lingke_get_json(
+                client,
+                "/v1/skills/task-status",
+                api_key,
+                params={"task_id": task_id.strip()},
+            )
+            is_final = _first_named_value(task, {"is_final"}) is True
+            state = str(_first_named_value(task, {"state"}) or "").lower()
+            if is_final:
+                if state != "success":
+                    detail = _first_named_value(task, {"message", "msg", "error"})
+                    raise _LingkeApiError(
+                        f"灵客 AI 媒体任务失败：{detail or state or 'unknown'}"
+                    )
+                result_url = _first_named_value(task, {"result_url"})
+                if isinstance(result_url, list):
+                    result_url = next(
+                        (url for url in result_url if isinstance(url, str)), None
+                    )
+                if not isinstance(result_url, str) or not result_url.startswith("http"):
+                    raise _LingkeApiError("灵客 AI 媒体任务没有返回可下载的结果")
+                downloaded = client.get(result_url)
+                downloaded.raise_for_status()
+                return bytes(downloaded.content)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _LingkeApiError("灵客 AI 媒体任务等待超时")
+            time.sleep(min(5.0, remaining))
+
+
+def _save_output_png(image_bytes: bytes, output_path: Path) -> None:
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image.load()
+            if image.mode not in {"RGB", "RGBA"}:
+                image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            image.save(output_path, format="PNG", optimize=True)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise RuntimeError("灵客 AI 返回了无法读取的图片") from exc
+
+
+async def _run_job(
+    job: _MvpJob,
+    *,
+    api_key: str,
+    image_bytes: bytes,
+    resolution: str,
+    quality: str,
+    count: int,
+) -> None:
+    try:
+        async with _RUNNING_LIMIT:
+            job.status = "running"
+            job.progress = 15
+            job.stage = "ocr"
+            job.stage_label = "正在识别并锁定原图文案"
+            ocr_status, recognized_texts = await asyncio.to_thread(
+                _detect_texts_safely, image_bytes
+            )
+            job.ocr_status = ocr_status
+            job.recognized_texts = recognized_texts
+            job.prompt = _append_ocr_guard(job.prompt, recognized_texts)
+
+            job.progress = 24
+            job.stage = "segment"
+            job.stage_label = "正在建立商品身份与结构保护规则"
+            await asyncio.sleep(0)
+
+            job.progress = 29
+            job.stage = "segment"
+            job.stage_label = "正在校验灵客能力、模型权限与余额"
+            preflight = await asyncio.to_thread(
+                _preflight_lingke_sync,
+                api_key=api_key,
+                resolution=resolution,
+            )
+
+            for index in range(count):
+                item_number = index + 1
+                item_start = 32 + int(56 * index / count)
+                item_end = 32 + int(56 * item_number / count)
+                job.progress = item_start
+                job.stage = "generating"
+                job.stage_label = f"GPT Image 2 正在生成第 {item_number}/{count} 张"
+                generation = asyncio.create_task(
+                    asyncio.to_thread(
+                        _generate_linkai_sync,
+                        api_key=api_key,
+                        image_bytes=image_bytes,
+                        image_mime=job.source_mime,
+                        prompt=job.prompt,
+                        pixel_size=preflight.pixel_size,
+                        quality=quality,
+                        generation_mode=preflight.generation_mode,
+                        declared_params=preflight.declared_params,
+                    )
+                )
+                while not generation.done():
+                    done, _pending = await asyncio.wait({generation}, timeout=3.0)
+                    if done:
+                        break
+                    job.progress = min(item_end - 2, job.progress + 1)
+                result = await generation
+
+                job.progress = max(job.progress, item_end - 1)
+                job.stage = "compose"
+                job.stage_label = f"正在保存第 {item_number}/{count} 张结果"
+                output_path = job.source_path.parent / f"result-{item_number:02d}.png"
+                await asyncio.to_thread(_save_output_png, result, output_path)
+                job.output_paths.append(output_path)
+
+                job.stage = "quality"
+                job.stage_label = f"正在质检第 {item_number}/{count} 张结果"
+                output_texts: list[str] = []
+                if job.ocr_status == "ready":
+                    _output_ocr_status, output_texts = await asyncio.to_thread(
+                        _detect_texts_safely, result
+                    )
+                score = await asyncio.to_thread(
+                    score_generated_image,
+                    image_bytes,
+                    result,
+                    source_texts=job.recognized_texts,
+                    output_texts=output_texts,
+                )
+                job.quality_scores.append(score)
+                job.progress = item_end
+
+            job.progress = 96
+            job.stage = "quality"
+            job.stage_label = "正在汇总相似度与发布建议"
+            await asyncio.sleep(0)
+            job.progress = 100
+            job.stage = "completed"
+            job.stage_label = "生成完成"
+            job.status = "succeeded"
+    except Exception as exc:  # noqa: BLE001 - converted into a safe job error
+        job.status = "failed"
+        job.stage = "failed"
+        job.stage_label = "生成失败"
+        job.error_message = _friendly_error(exc)
+    finally:
+        # Drop the only long-lived reference held by this coroutine as soon as
+        # the upstream request finishes.  The value was never persisted.
+        api_key = ""
+
+
+@router.post("/generate", response_model=MvpJobOut, status_code=202)
+async def create_mvp_generation(
+    image: Annotated[UploadFile, File(description="商品主图")],
+    api_key: Annotated[str, Form(description="LingkeAI API Key")],
+    prompt: Annotated[str, Form(max_length=4_000)] = "",
+    style: Annotated[str, Form()] = "clean-studio",
+    angle: Annotated[str, Form()] = "original",
+    fidelity: Annotated[str, Form()] = "strict",
+    resolution: Annotated[str, Form()] = "2K",
+    quality: Annotated[str, Form()] = "medium",
+    count: Annotated[int, Form(ge=1, le=10)] = 1,
+) -> MvpJobOut:
+    clean_key = _normalise_api_key(api_key)
+    if len(clean_key) < 8 or len(clean_key) > 512:
+        raise HTTPException(status_code=422, detail="请输入有效的灵客 AI Key")
+    clean_style = _validate_choice(style, _STYLE_PROMPTS, "style")
+    clean_angle = _validate_choice(angle, _ANGLE_PROMPTS, "angle")
+    clean_fidelity = _validate_choice(fidelity, _FIDELITY_PROMPTS, "fidelity")
+    clean_resolution = resolution.strip().upper()
+    if clean_resolution not in {"1K", "2K", "4K"}:
+        raise HTTPException(status_code=422, detail="resolution 必须是 1K、2K 或 4K")
+    clean_quality = quality.strip().lower()
+    if clean_quality not in {"low", "medium", "high"}:
+        raise HTTPException(status_code=422, detail="quality 必须是 low、medium 或 high")
+    clean_count = int(count)
+    if not 1 <= clean_count <= 10:
+        raise HTTPException(status_code=422, detail="count 必须在 1 到 10 之间")
+
+    image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
+    mime_type, extension = _inspect_image(image_bytes, image.content_type)
+    job_id = f"mvp_{uuid.uuid4().hex}"
+    job_dir = imagegen_output_dir() / "mvp" / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    source_path = job_dir / f"source{extension}"
+    source_path.write_bytes(image_bytes)
+    effective_prompt = _build_prompt(
+        user_prompt=prompt,
+        style=clean_style,
+        angle=clean_angle,
+        fidelity=clean_fidelity,
+    )
+    job = _MvpJob(
+        job_id=job_id,
+        status="queued",
+        progress=10,
+        stage="uploaded",
+        stage_label="图片上传完成",
+        source_path=source_path,
+        source_mime=mime_type,
+        prompt=effective_prompt,
+        style=clean_style,
+        angle=clean_angle,
+        fidelity=clean_fidelity,
+        created_at=datetime.now(UTC).isoformat(),
+        count=clean_count,
+    )
+    _JOBS[job_id] = job
+    task = asyncio.create_task(
+        _run_job(
+            job,
+            api_key=clean_key,
+            image_bytes=image_bytes,
+            resolution=clean_resolution,
+            quality=clean_quality,
+            count=clean_count,
+        )
+    )
+    _TASKS[job_id] = task
+    task.add_done_callback(lambda _task: _TASKS.pop(job_id, None))
+    return _job_out(job)
+
+
+@router.get("/jobs/{job_id}", response_model=MvpJobOut)
+def get_mvp_job(job_id: str) -> MvpJobOut:
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="生成任务不存在或服务已重启")
+    return _job_out(job)
+
+
+@router.get("/jobs/{job_id}/source")
+def get_mvp_source(job_id: str) -> FileResponse:
+    job = _JOBS.get(job_id)
+    if job is None or not job.source_path.is_file():
+        raise HTTPException(status_code=404, detail="原图不存在")
+    return FileResponse(
+        job.source_path,
+        media_type=job.source_mime,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/jobs/{job_id}/output")
+def get_mvp_output(job_id: str) -> FileResponse:
+    job = _JOBS.get(job_id)
+    if job is None or not job.output_paths or not job.output_paths[0].is_file():
+        raise HTTPException(status_code=404, detail="结果图尚未生成")
+    return FileResponse(
+        job.output_paths[0],
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/jobs/{job_id}/outputs/{index}")
+def get_mvp_output_by_index(job_id: str, index: int) -> FileResponse:
+    job = _JOBS.get(job_id)
+    if job is None or index < 1 or index > len(job.output_paths):
+        raise HTTPException(status_code=404, detail="结果图不存在")
+    output_path = job.output_paths[index - 1]
+    if not output_path.is_file():
+        raise HTTPException(status_code=404, detail="结果图不存在")
+    return FileResponse(
+        output_path,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )

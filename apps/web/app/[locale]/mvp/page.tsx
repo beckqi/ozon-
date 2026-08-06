@@ -1,0 +1,846 @@
+'use client';
+
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  ImagePlus,
+  LoaderCircle,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  UploadCloud,
+} from 'lucide-react';
+import * as React from 'react';
+
+import { Sidebar } from '@/components/shell/sidebar';
+import { Topbar } from '@/components/shell/topbar';
+import { Badge } from '@/components/ui/badge';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { useMvpGeneration } from '@/hooks/use-mvp-generation';
+import type { MvpJobStage, MvpQualityScore } from '@/lib/mvp/api';
+import { cn } from '@/lib/utils';
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const ACCEPTED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const API_KEY_STORAGE_KEY = 'viskit:mvp:lingke-api-key';
+
+const STAGES: ReadonlyArray<{
+  id: MvpJobStage;
+  label: string;
+  shortLabel: string;
+}> = [
+  { id: 'upload', label: '上传原图', shortLabel: '上传' },
+  { id: 'ocr', label: '识别并保护原图文案', shortLabel: '文案' },
+  { id: 'segment', label: '锁定商品身份与结构', shortLabel: '锁定' },
+  { id: 'generate', label: 'AI 生成', shortLabel: '生图' },
+  { id: 'compose', label: '保存生成结果', shortLabel: '保存' },
+  { id: 'quality', label: '相似度与质量预检', shortLabel: '质检' },
+  { id: 'complete', label: '生成完成', shortLabel: '完成' },
+];
+
+const fieldClassName =
+  'h-10 w-full rounded-input border border-border-strong bg-surface-02 px-s-3 text-sm text-ink-primary outline-none transition-colors placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent-glow disabled:cursor-not-allowed disabled:opacity-60';
+
+const QUALITY_LABELS: Record<MvpQualityScore['decision'], string> = {
+  pass: '建议通过',
+  review: '需要复核',
+  replace: '建议重生成',
+};
+
+function qualityClassName(decision: MvpQualityScore['decision']): string {
+  if (decision === 'pass') return 'border-success/30 bg-success/10 text-success';
+  if (decision === 'replace') return 'border-danger/30 bg-danger/10 text-danger';
+  return 'border-warning/30 bg-warning/10 text-warning';
+}
+
+function validateImage(file: File): string | null {
+  if (!ACCEPTED_IMAGE_TYPES.has(file.type)) return '请上传 JPG、PNG 或 WebP 图片。';
+  if (file.size > MAX_IMAGE_BYTES) return '图片不能超过 10 MB。';
+  return null;
+}
+
+function formatFileSize(size: number): string {
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function stageStatusText(
+  phase: ReturnType<typeof useMvpGeneration>['phase'],
+  stage: MvpJobStage
+): string {
+  if (phase === 'creating') return '正在上传原图并创建任务';
+  if (phase === 'success') return '结果已生成，可以直接对比和下载';
+  if (phase === 'error') return '任务已中断';
+  if (phase === 'running') {
+    return STAGES.find((item) => item.id === stage)?.label ?? '正在处理';
+  }
+  return '等待开始';
+}
+
+export default function MvpPage() {
+  const [image, setImage] = React.useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
+  const [apiKey, setApiKey] = React.useState('');
+  const [showApiKey, setShowApiKey] = React.useState(false);
+  const [rememberApiKey, setRememberApiKey] = React.useState(true);
+  const [storedKeyLoaded, setStoredKeyLoaded] = React.useState(false);
+  const [count, setCount] = React.useState(1);
+  const [style, setStyle] = React.useState<
+    'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion'
+  >('promotion');
+  const [angle, setAngle] = React.useState<
+    'original' | 'slight-left' | 'slight-right' | 'top-down'
+  >('original');
+  const [fidelity, setFidelity] = React.useState(90);
+  const [prompt, setPrompt] = React.useState('');
+  const [fileError, setFileError] = React.useState<string | null>(null);
+  const [isDragging, setIsDragging] = React.useState(false);
+  const generation = useMvpGeneration();
+
+  React.useEffect(() => {
+    const stored = window.localStorage.getItem(API_KEY_STORAGE_KEY);
+    if (stored) setApiKey(stored);
+    setStoredKeyLoaded(true);
+  }, []);
+
+  React.useEffect(() => {
+    if (!storedKeyLoaded) return;
+    if (rememberApiKey && apiKey.trim()) {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, apiKey.trim());
+    } else {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    }
+  }, [apiKey, rememberApiKey, storedKeyLoaded]);
+
+  React.useEffect(() => {
+    if (!image) {
+      setPreviewUrl(null);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(image);
+    setPreviewUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [image]);
+
+  const isBusy = generation.phase === 'creating' || generation.phase === 'running';
+  const activeStage = generation.snapshot?.stage ?? 'upload';
+  const activeStageIndex = STAGES.findIndex((stage) => stage.id === activeStage);
+  const progress =
+    generation.phase === 'success'
+      ? 100
+      : (generation.snapshot?.progress ?? (generation.phase === 'creating' ? 3 : 0));
+
+  const selectImage = React.useCallback(
+    (next: File | null) => {
+      if (!next) return;
+      const error = validateImage(next);
+      setFileError(error);
+      if (error) return;
+      generation.reset();
+      setImage(next);
+    },
+    [generation.reset]
+  );
+
+  const handleSubmit = React.useCallback(
+    (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (!image || !apiKey.trim() || isBusy) return;
+      void generation.start({
+        image,
+        apiKey: apiKey.trim(),
+        prompt: prompt.trim(),
+        style,
+        angle,
+        fidelity: fidelity >= 90 ? 'strict' : fidelity >= 75 ? 'balanced' : 'creative',
+        resolution: '2K',
+        quality: 'medium',
+        count,
+      });
+    },
+    [angle, apiKey, count, fidelity, generation.start, image, isBusy, prompt, style]
+  );
+
+  const handleReset = React.useCallback(() => {
+    generation.reset();
+    setPrompt('');
+  }, [generation.reset]);
+
+  const clearImage = React.useCallback(() => {
+    generation.reset();
+    setImage(null);
+    setFileError(null);
+  }, [generation.reset]);
+
+  const clearSavedApiKey = React.useCallback(() => {
+    window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    setApiKey('');
+    setShowApiKey(false);
+  }, []);
+
+  const outputUrls = generation.snapshot?.output_urls ?? [];
+
+  return (
+    <div className="grid h-screen grid-cols-[240px_1fr] grid-rows-[64px_1fr] overflow-hidden bg-ink-base">
+      <div className="row-span-2">
+        <Sidebar />
+      </div>
+      <div className="col-start-2">
+        <Topbar />
+      </div>
+
+      <main className="col-start-2 row-start-2 overflow-auto bg-ink-base p-s-6">
+        <div className="mx-auto flex max-w-[1500px] flex-col gap-s-5">
+          <header className="flex flex-col gap-s-4 border-b border-border-subtle pb-s-5 lg:flex-row lg:items-end lg:justify-between">
+            <div className="flex max-w-3xl flex-col gap-s-3">
+              <div className="flex flex-wrap items-center gap-s-2">
+                <Badge variant="secondary">MVP 试用版</Badge>
+                <Badge variant="outline" className="font-mono">
+                  LingkeAI · GPT Image 2
+                </Badge>
+              </div>
+              <div>
+                <h1 className="font-display text-4xl leading-tight text-ink-primary">
+                  拼多多主图试洗
+                </h1>
+                <p className="mt-s-2 max-w-2xl text-sm leading-6 text-ink-muted">
+                  上传一张商品图，保留商品身份与重要信息，用新的背景、构图和光影生成一张更协调的主图。
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-s-2 rounded-std border border-success/30 bg-success/10 px-s-3 py-s-2 text-xs text-ink-secondary">
+              <ShieldCheck aria-hidden="true" className="h-4 w-4 shrink-0 text-success" />
+              API Key 可保存到此浏览器，也可随时一键清除
+            </div>
+          </header>
+
+          <div className="grid min-h-0 grid-cols-1 gap-s-5 xl:grid-cols-[390px_minmax(0,1fr)]">
+            <form onSubmit={handleSubmit} className="flex flex-col gap-s-4">
+              <Card>
+                <CardHeader>
+                  <div className="flex items-start justify-between gap-s-3">
+                    <div>
+                      <CardTitle>1. 原图与密钥</CardTitle>
+                      <CardDescription className="mt-s-1">
+                        支持单张 JPG、PNG、WebP，最大 10 MB
+                      </CardDescription>
+                    </div>
+                    <ImagePlus aria-hidden="true" className="h-5 w-5 text-accent" />
+                  </div>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-s-4">
+                  <div
+                    className={cn(
+                      'relative overflow-hidden rounded-std border border-dashed transition-colors',
+                      isDragging
+                        ? 'border-accent bg-accent-wash'
+                        : 'border-border-strong bg-surface-02 hover:border-accent/70'
+                    )}
+                    onDragEnter={(event) => {
+                      event.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragOver={(event) => event.preventDefault()}
+                    onDragLeave={(event) => {
+                      event.preventDefault();
+                      setIsDragging(false);
+                    }}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      setIsDragging(false);
+                      selectImage(event.dataTransfer.files.item(0));
+                    }}
+                  >
+                    <label
+                      htmlFor="mvp-image-upload"
+                      className="flex min-h-48 cursor-pointer flex-col items-center justify-center gap-s-3 p-s-4 text-center"
+                    >
+                      {previewUrl ? (
+                        <img
+                          src={previewUrl}
+                          alt="待试洗商品原图"
+                          className="absolute inset-0 h-full w-full object-contain"
+                        />
+                      ) : (
+                        <>
+                          <span className="flex h-12 w-12 items-center justify-center rounded-pill bg-accent-wash text-accent">
+                            <UploadCloud aria-hidden="true" className="h-5 w-5" />
+                          </span>
+                          <span className="text-sm font-medium text-ink-primary">
+                            点击或拖入商品主图
+                          </span>
+                          <span className="text-xs text-ink-muted">
+                            建议使用清晰、无遮挡的正方形图片
+                          </span>
+                        </>
+                      )}
+                      <input
+                        id="mvp-image-upload"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="sr-only"
+                        onChange={(event) => {
+                          selectImage(event.currentTarget.files?.item(0) ?? null);
+                          event.currentTarget.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {image ? (
+                    <div className="flex items-center justify-between gap-s-3 text-xs">
+                      <div className="min-w-0">
+                        <p className="truncate text-ink-secondary">{image.name}</p>
+                        <p className="text-ink-muted">{formatFileSize(image.size)}</p>
+                      </div>
+                      <Button type="button" variant="ghost" size="sm" onClick={clearImage}>
+                        移除
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  {fileError ? (
+                    <p className="flex items-center gap-s-2 text-xs text-danger" role="alert">
+                      <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
+                      {fileError}
+                    </p>
+                  ) : null}
+
+                  <div className="flex flex-col gap-s-2">
+                    <label htmlFor="mvp-api-key" className="text-sm font-medium text-ink-secondary">
+                      灵客 AI API Key
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="mvp-api-key"
+                        type={showApiKey ? 'text' : 'password'}
+                        value={apiKey}
+                        autoComplete="off"
+                        spellCheck={false}
+                        placeholder="sk-..."
+                        className={cn(fieldClassName, 'pr-11 font-mono')}
+                        onChange={(event) => setApiKey(event.currentTarget.value)}
+                      />
+                      <button
+                        type="button"
+                        aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                        className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-ink-muted hover:text-ink-primary"
+                        onClick={() => setShowApiKey((value) => !value)}
+                      >
+                        {showApiKey ? (
+                          <EyeOff aria-hidden="true" className="h-4 w-4" />
+                        ) : (
+                          <Eye aria-hidden="true" className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-s-2 text-xs">
+                      <label className="flex cursor-pointer items-center gap-s-2 text-ink-secondary">
+                        <input
+                          type="checkbox"
+                          checked={rememberApiKey}
+                          className="h-4 w-4 accent-[var(--accent)]"
+                          onChange={(event) => setRememberApiKey(event.currentTarget.checked)}
+                        />
+                        保存到此浏览器
+                      </label>
+                      <button
+                        type="button"
+                        className="text-ink-muted underline-offset-4 hover:text-danger hover:underline"
+                        onClick={clearSavedApiKey}
+                      >
+                        清除本机 Key
+                      </button>
+                    </div>
+                    <p className="text-xs leading-5 text-ink-muted">
+                      勾选后仅保存在当前浏览器；生成时才发送给本机后端，不写入项目数据库。
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>2. 生成偏好</CardTitle>
+                  <CardDescription>先用少量参数验证 GPT Image 2 的实际效果</CardDescription>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-s-4">
+                  <div className="grid grid-cols-2 gap-s-3">
+                    <div className="flex flex-col gap-s-2">
+                      <label htmlFor="mvp-style" className="text-sm font-medium text-ink-secondary">
+                        画面风格
+                      </label>
+                      <select
+                        id="mvp-style"
+                        className={fieldClassName}
+                        value={style}
+                        onChange={(event) =>
+                          setStyle(
+                            event.currentTarget.value as
+                              | 'clean-studio'
+                              | 'premium-color'
+                              | 'lifestyle'
+                              | 'promotion'
+                          )
+                        }
+                      >
+                        <option value="promotion">平台爆款</option>
+                        <option value="clean-studio">干净棚拍</option>
+                        <option value="lifestyle">生活场景</option>
+                        <option value="premium-color">高级质感</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-col gap-s-2">
+                      <label htmlFor="mvp-angle" className="text-sm font-medium text-ink-secondary">
+                        商品角度
+                      </label>
+                      <select
+                        id="mvp-angle"
+                        className={fieldClassName}
+                        value={angle}
+                        onChange={(event) =>
+                          setAngle(
+                            event.currentTarget.value as
+                              | 'original'
+                              | 'slight-left'
+                              | 'slight-right'
+                              | 'top-down'
+                          )
+                        }
+                      >
+                        <option value="original">保持原角度</option>
+                        <option value="slight-left">轻微左转</option>
+                        <option value="slight-right">轻微右转</option>
+                        <option value="top-down">轻微俯拍</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-s-2">
+                    <div className="flex items-center justify-between gap-s-3">
+                      <label
+                        htmlFor="mvp-fidelity"
+                        className="text-sm font-medium text-ink-secondary"
+                      >
+                        商品保真强度
+                      </label>
+                      <span className="rounded-pill bg-accent-wash px-s-2 py-1 font-mono text-xs text-accent">
+                        {fidelity}%
+                      </span>
+                    </div>
+                    <input
+                      id="mvp-fidelity"
+                      type="range"
+                      min={60}
+                      max={100}
+                      step={5}
+                      value={fidelity}
+                      className="h-2 w-full cursor-pointer accent-[var(--accent)]"
+                      onChange={(event) => setFidelity(Number(event.currentTarget.value))}
+                    />
+                    <div className="flex justify-between text-[11px] text-ink-muted">
+                      <span>更有创意</span>
+                      <span>更接近原商品</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-s-2">
+                    <label htmlFor="mvp-count" className="text-sm font-medium text-ink-secondary">
+                      生成数量
+                    </label>
+                    <select
+                      id="mvp-count"
+                      className={fieldClassName}
+                      value={count}
+                      disabled={isBusy}
+                      onChange={(event) => setCount(Number(event.currentTarget.value))}
+                    >
+                      {Array.from({ length: 10 }, (_, index) => index + 1).map((value) => (
+                        <option key={value} value={value}>
+                          {value} 张
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs leading-5 text-ink-muted">
+                      最多 10 张，将逐张调用灵客生成并按实际张数计费。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col gap-s-2">
+                    <label htmlFor="mvp-prompt" className="text-sm font-medium text-ink-secondary">
+                      补充要求（可选）
+                    </label>
+                    <textarea
+                      id="mvp-prompt"
+                      value={prompt}
+                      maxLength={800}
+                      rows={4}
+                      placeholder="例如：保留红色价格标签，背景改成夏日厨房，商品放在画面中央……"
+                      className="w-full resize-y rounded-input border border-border-strong bg-surface-02 px-s-3 py-s-2 text-sm leading-6 text-ink-primary outline-none transition-colors placeholder:text-ink-faint focus:border-accent focus:ring-2 focus:ring-accent-glow"
+                      onChange={(event) => setPrompt(event.currentTarget.value)}
+                    />
+                    <span className="self-end font-mono text-[11px] text-ink-muted">
+                      {prompt.length}/800
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-s-2 text-xs text-ink-muted">
+                    <span className="rounded-pill border border-border-subtle px-s-2 py-1">
+                      2K · 1:1
+                    </span>
+                    <span className="rounded-pill border border-border-subtle px-s-2 py-1">
+                      平衡质量
+                    </span>
+                    <span className="rounded-pill border border-border-subtle px-s-2 py-1">
+                      {count} 张生成
+                    </span>
+                  </div>
+
+                  <Button
+                    type="submit"
+                    size="lg"
+                    disabled={!image || !apiKey.trim() || isBusy}
+                    className="w-full"
+                  >
+                    {isBusy ? (
+                      <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Sparkles aria-hidden="true" className="h-4 w-4" />
+                    )}
+                    {isBusy ? `正在生成 ${count} 张，请稍候` : `开始生成 ${count} 张主图`}
+                  </Button>
+                </CardContent>
+              </Card>
+            </form>
+
+            <section className="flex min-w-0 flex-col gap-s-4" aria-label="生成结果">
+              <Card>
+                <CardHeader className="pb-s-4">
+                  <div className="flex flex-col gap-s-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <CardTitle>生成进度</CardTitle>
+                      <CardDescription className="mt-s-1">
+                        {stageStatusText(generation.phase, activeStage)}
+                      </CardDescription>
+                    </div>
+                    <div className="flex items-center gap-s-2">
+                      <span className="font-mono text-sm text-ink-secondary">{progress}%</span>
+                      {generation.phase !== 'idle' ? (
+                        <Button type="button" variant="ghost" size="sm" onClick={handleReset}>
+                          <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                          重置
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <div
+                    className="h-2 overflow-hidden rounded-pill bg-surface-03"
+                    role="progressbar"
+                    tabIndex={0}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progress}
+                    aria-label="主图生成进度"
+                  >
+                    <div
+                      className="h-full rounded-pill bg-accent transition-[width] duration-slow ease-out"
+                      style={{ width: `${progress}%` }}
+                    />
+                  </div>
+
+                  <ol className="mt-s-4 grid grid-cols-7 gap-s-1" aria-label="生成阶段">
+                    {STAGES.map((stage, index) => {
+                      const completed =
+                        generation.phase === 'success' ||
+                        (generation.phase !== 'idle' && index < activeStageIndex);
+                      const active =
+                        generation.phase !== 'idle' &&
+                        generation.phase !== 'success' &&
+                        index === activeStageIndex;
+                      return (
+                        <li key={stage.id} className="flex min-w-0 flex-col items-center gap-s-2">
+                          <span
+                            className={cn(
+                              'flex h-7 w-7 items-center justify-center rounded-pill border text-[11px] font-medium transition-colors',
+                              completed
+                                ? 'border-success bg-success text-ink-base-l'
+                                : active
+                                  ? 'border-accent bg-accent-wash text-accent'
+                                  : 'border-border-strong bg-surface-02 text-ink-muted'
+                            )}
+                          >
+                            {completed ? (
+                              <Check aria-hidden="true" className="h-3.5 w-3.5" />
+                            ) : (
+                              index + 1
+                            )}
+                          </span>
+                          <span
+                            className={cn(
+                              'max-w-full truncate text-center text-[11px]',
+                              active || completed ? 'text-ink-secondary' : 'text-ink-faint'
+                            )}
+                            title={stage.label}
+                          >
+                            {stage.shortLabel}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+
+                  {generation.errorMessage ? (
+                    <div
+                      className="mt-s-4 flex items-start gap-s-3 rounded-std border border-danger/40 bg-danger/10 p-s-3 text-sm text-ink-secondary"
+                      role="alert"
+                    >
+                      <AlertCircle
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-danger"
+                      />
+                      <div>
+                        <p className="font-medium text-ink-primary">生成没有完成</p>
+                        <p className="mt-s-1 break-words text-xs leading-5">
+                          {generation.errorMessage}
+                        </p>
+                      </div>
+                    </div>
+                  ) : null}
+                </CardContent>
+              </Card>
+
+              <Card className="min-h-0 flex-1">
+                <CardHeader className="pb-s-4">
+                  <div className="flex flex-col gap-s-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div>
+                      <CardTitle>原图 / 生成结果</CardTitle>
+                      <CardDescription className="mt-s-1">
+                        先看整体和谐度，再检查商品结构、包装文字和颜色是否发生变化
+                      </CardDescription>
+                    </div>
+                    {outputUrls.length > 0 ? (
+                      <Badge variant="secondary" className="shrink-0">
+                        已生成 {outputUrls.length} 张
+                      </Badge>
+                    ) : null}
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <div className="grid grid-cols-1 gap-s-4 md:grid-cols-2">
+                    <figure className="overflow-hidden rounded-std border border-border-subtle bg-surface-02">
+                      <figcaption className="flex h-10 items-center justify-between border-b border-border-subtle px-s-3 text-xs text-ink-secondary">
+                        <span>原始主图</span>
+                        {image ? <span className="font-mono text-ink-muted">SOURCE</span> : null}
+                      </figcaption>
+                      <div className="flex aspect-square items-center justify-center p-s-3">
+                        {previewUrl ? (
+                          <img
+                            src={previewUrl}
+                            alt="原始商品主图"
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center gap-s-3 text-center text-ink-muted">
+                            <ImagePlus aria-hidden="true" className="h-8 w-8 text-ink-faint" />
+                            <p className="text-xs">上传图片后在这里预览</p>
+                          </div>
+                        )}
+                      </div>
+                    </figure>
+
+                    <div
+                      className={cn(
+                        'grid gap-s-3',
+                        outputUrls.length > 1 ? 'sm:grid-cols-2' : 'grid-cols-1'
+                      )}
+                    >
+                      {outputUrls.length > 0 ? (
+                        outputUrls.map((url, index) => {
+                          const quality = generation.snapshot?.quality_scores.find(
+                            (score) => score.index === index + 1
+                          );
+                          return (
+                            <figure
+                              key={url}
+                              className="overflow-hidden rounded-std border border-border-subtle bg-surface-02"
+                            >
+                              <figcaption className="flex h-10 items-center justify-between border-b border-border-subtle px-s-3 text-xs text-ink-secondary">
+                                <span>结果 {index + 1}</span>
+                                <a
+                                  href={url}
+                                  download={`lingke-result-${index + 1}.png`}
+                                  aria-label={`下载结果 ${index + 1}`}
+                                  className={cn(
+                                    buttonVariants({ variant: 'ghost', size: 'sm' }),
+                                    'h-7 px-s-2'
+                                  )}
+                                >
+                                  <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                                  下载
+                                </a>
+                              </figcaption>
+                              <div className="flex aspect-square items-center justify-center p-s-2">
+                                <img
+                                  src={url}
+                                  alt={`灵客生成的商品主图 ${index + 1}`}
+                                  className="h-full w-full object-contain"
+                                />
+                              </div>
+                              {quality ? (
+                                <div className="border-t border-border-subtle p-s-3">
+                                  <div className="flex items-center justify-between gap-s-2">
+                                    <span className="text-xs font-medium text-ink-secondary">
+                                      质量预检 {quality.overall} 分
+                                    </span>
+                                    <Badge className={qualityClassName(quality.decision)}>
+                                      {QUALITY_LABELS[quality.decision]}
+                                    </Badge>
+                                  </div>
+                                  <dl className="mt-s-3 grid grid-cols-2 gap-x-s-3 gap-y-s-2 text-[11px]">
+                                    <div className="flex items-center justify-between gap-s-2">
+                                      <dt className="text-ink-muted">商品相似度</dt>
+                                      <dd className="font-mono text-ink-primary">
+                                        {quality.product_similarity}%
+                                      </dd>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-s-2">
+                                      <dt className="text-ink-muted">颜色一致性</dt>
+                                      <dd className="font-mono text-ink-primary">
+                                        {quality.color_consistency}%
+                                      </dd>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-s-2">
+                                      <dt className="text-ink-muted">画面变化量</dt>
+                                      <dd className="font-mono text-ink-primary">
+                                        {quality.visual_change}%
+                                      </dd>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-s-2">
+                                      <dt className="text-ink-muted">文案保留</dt>
+                                      <dd className="font-mono text-ink-primary">
+                                        {quality.text_accuracy === null
+                                          ? '待 OCR'
+                                          : `${quality.text_accuracy}%`}
+                                      </dd>
+                                    </div>
+                                  </dl>
+                                  <p className="mt-s-3 text-[11px] leading-5 text-ink-muted">
+                                    {quality.notes[0]}
+                                  </p>
+                                </div>
+                              ) : null}
+                            </figure>
+                          );
+                        })
+                      ) : (
+                        <figure className="overflow-hidden rounded-std border border-border-subtle bg-surface-02">
+                          <figcaption className="flex h-10 items-center justify-between border-b border-border-subtle px-s-3 text-xs text-ink-secondary">
+                            <span>试洗结果</span>
+                            <span className="font-mono text-ink-muted">GPT IMAGE 2</span>
+                          </figcaption>
+                          <div className="relative flex aspect-square items-center justify-center p-s-3">
+                            {isBusy ? (
+                              <div className="flex flex-col items-center gap-s-3 text-center">
+                                <span className="flex h-12 w-12 items-center justify-center rounded-pill bg-accent-wash text-accent">
+                                  <LoaderCircle
+                                    aria-hidden="true"
+                                    className="h-5 w-5 animate-spin"
+                                  />
+                                </span>
+                                <div>
+                                  <p className="text-sm font-medium text-ink-primary">
+                                    {stageStatusText(generation.phase, activeStage)}
+                                  </p>
+                                  <p className="mt-s-1 text-xs text-ink-muted">
+                                    多张结果会逐张生成并显示
+                                  </p>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex max-w-xs flex-col items-center gap-s-3 text-center text-ink-muted">
+                                <Sparkles aria-hidden="true" className="h-8 w-8 text-ink-faint" />
+                                <p className="text-xs leading-5">
+                                  填入 API Key 并开始生成后，全部结果会显示在这里
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        </figure>
+                      )}
+                    </div>
+                  </div>
+
+                  {generation.snapshot ? (
+                    <div className="mt-s-4 grid gap-s-3 rounded-std border border-border-subtle bg-surface-02 p-s-4 sm:grid-cols-[180px_1fr]">
+                      <div>
+                        <div className="flex items-center gap-s-2">
+                          <ShieldCheck aria-hidden="true" className="h-4 w-4 text-accent" />
+                          <p className="text-sm font-medium text-ink-primary">商品锁定</p>
+                        </div>
+                        <p className="mt-s-2 text-xs leading-5 text-ink-muted">
+                          已启用商品身份、结构、包装、颜色和数量保护规则。
+                        </p>
+                      </div>
+                      <div className="border-t border-border-subtle pt-s-3 sm:border-l sm:border-t-0 sm:pl-s-4 sm:pt-0">
+                        <div className="flex flex-wrap items-center gap-s-2">
+                          <p className="text-sm font-medium text-ink-primary">文案保护</p>
+                          <Badge variant="secondary">
+                            {generation.snapshot.ocr.status === 'ready'
+                              ? `识别 ${generation.snapshot.ocr.texts.length} 条`
+                              : generation.snapshot.ocr.status === 'unavailable'
+                                ? 'OCR 待安装'
+                                : generation.snapshot.ocr.status === 'empty'
+                                  ? '未发现文案'
+                                  : '识别中'}
+                          </Badge>
+                        </div>
+                        {generation.snapshot.ocr.texts.length > 0 ? (
+                          <div className="mt-s-2 flex flex-wrap gap-s-2">
+                            {generation.snapshot.ocr.texts.map((text) => (
+                              <span
+                                key={text}
+                                className="max-w-full truncate rounded-pill border border-border-subtle bg-surface-03 px-s-2 py-1 text-[11px] text-ink-secondary"
+                                title={text}
+                              >
+                                {text}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="mt-s-2 text-xs leading-5 text-ink-muted">
+                            {generation.snapshot.ocr.status === 'unavailable'
+                              ? '当前电脑未安装本地 OCR；不影响生图，相似度评分仍会执行。'
+                              : '识别结果会自动加入生成保护词。'}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {generation.phase === 'success' ? (
+                    <div className="mt-s-4 flex items-start gap-s-3 rounded-std border border-success/30 bg-success/10 p-s-3 text-xs leading-5 text-ink-secondary">
+                      <CheckCircle2
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-success"
+                      />
+                      <p>
+                        已完成本地轻量质检和商品锁定。分数用于快速筛选，最终发布前仍请重点检查包装文字、商品数量、接口结构和颜色。
+                      </p>
+                    </div>
+                  ) : null}
+                </CardContent>
+              </Card>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

@@ -24,6 +24,7 @@ from apps.api.routes.health import router as health_router
 from apps.api.routes.images import router as images_router
 from apps.api.routes.kits import router as kits_router
 from apps.api.routes.metrics import router as metrics_router
+from apps.api.routes.mvp import router as mvp_router
 from apps.api.routes.onboarding import router as onboarding_router
 from apps.api.routes.providers import router as providers_router
 from apps.api.routes.queue import router as queue_router
@@ -71,7 +72,7 @@ def _bootstrap_config_if_missing(path: Path) -> None:
     if not _example_path.exists():
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_example_path.read_text())
+    path.write_text(_example_path.read_text(encoding="utf-8"), encoding="utf-8")
     logger.info("Bootstrapped %s from %s", path, _example_path)
 
 
@@ -139,6 +140,7 @@ app.include_router(kits_router)
 # GET /_warmup/extract vs POST /{kit_id}/extract by HTTP method, not ordering.
 app.include_router(extract_router)
 app.include_router(metrics_router)
+app.include_router(mvp_router)
 app.include_router(queue_router)
 app.include_router(providers_router)
 app.include_router(onboarding_router)

@@ -8,6 +8,7 @@ plugin reference project:
 - gemini_openai
 - openai
 - chatgpt2api
+- linkai
 - volcengine_ark
 - z_image_gitee
 - jimeng2api
@@ -40,6 +41,7 @@ type ImageAdapterType = Literal[
     "gemini_openai",
     "openai",
     "chatgpt2api",
+    "linkai",
     "volcengine_ark",
     "z_image_gitee",
     "jimeng2api",
@@ -52,6 +54,7 @@ IMAGE_ADAPTER_TYPES: tuple[ImageAdapterType, ...] = (
     "gemini_openai",
     "openai",
     "chatgpt2api",
+    "linkai",
     "volcengine_ark",
     "z_image_gitee",
     "jimeng2api",
@@ -70,6 +73,7 @@ _GITEE_BASE_URL = "https://ai.gitee.com"
 _JIMENG_BASE_URL = "http://localhost:5100"
 _XAI_BASE_URL = "https://api.x.ai"
 _CHATGPT2API_BASE_URL = "http://localhost:8000"
+_LINKAI_BASE_URL = "https://api.lk888.ai/api"
 
 _GEMINI_SAFETY_CATEGORIES: tuple[str, ...] = (
     "HARM_CATEGORY_HARASSMENT",
@@ -241,6 +245,7 @@ class _ImageRequest:
     size: str
     aspect_ratio: str | None
     resolution: str | None
+    quality: str | None
     n: int
     task_id: str | None
 
@@ -446,6 +451,8 @@ class UniversalImageGenerationAdapter:
             return _XAI_BASE_URL
         if self.adapter == "chatgpt2api":
             return _CHATGPT2API_BASE_URL
+        if self.adapter == "linkai":
+            return _LINKAI_BASE_URL
         return _OPENAI_BASE_URL
 
     def generate(
@@ -474,6 +481,7 @@ class UniversalImageGenerationAdapter:
             resolution=_normalise_resolution(
                 str(kwargs.pop("resolution", "") or "") or _resolution_from_size(provider_size)
             ),
+            quality=str(kwargs.pop("quality", "") or self.extra.get("quality") or "high").strip(),
             n=max(1, n),
             task_id=str(task_id) if task_id is not None else None,
         )
@@ -615,6 +623,8 @@ class UniversalImageGenerationAdapter:
             return self._request_openai(request)
         if self.adapter == "chatgpt2api":
             return self._request_chatgpt2api(request)
+        if self.adapter == "linkai":
+            return self._request_linkai(request)
         if self.adapter == "volcengine_ark":
             return self._request_volcengine(request)
         if self.adapter == "z_image_gitee":
@@ -811,6 +821,131 @@ class UniversalImageGenerationAdapter:
             )
         images = self._extract_openaiish_images(data)
         return images, data
+
+    def _request_linkai(self, request: _ImageRequest) -> tuple[list[bytes], dict[str, Any]]:
+        """Call LingkeAI's GPT Image 2 JSON image-to-image endpoint.
+
+        LingkeAI accepts source images as URLs or base64 data URIs.  Provider
+        inputs are byte-oriented, so encode them as data URIs and keep the
+        caller's API key confined to the Authorization header.
+        """
+        payload: dict[str, Any] = {
+            "model": "gpt-image-2",
+            "prompt": request.prompt,
+            "images": [_to_data_url(image) for image in request.images],
+            "size": self._linkai_size(request),
+            "quality": request.quality or "high",
+        }
+        try:
+            data = self._post_json(self._linkai_url(), payload, self._auth_headers())
+        except httpx.HTTPStatusError as exc:
+            task_id = self._linkai_task_id(self._response_json(exc.response))
+            if not task_id:
+                raise
+            data = self._poll_linkai_task(task_id)
+        else:
+            task_id = self._linkai_task_id(data)
+            if task_id and not isinstance(data.get("data"), list):
+                data = self._poll_linkai_task(task_id)
+        images = self._extract_openaiish_images(data)
+        return images, data
+
+    def _linkai_url(self) -> str:
+        base = self._base_url().rstrip("/")
+        if base.endswith("/v1/images/generations"):
+            return base
+        return _append_v1(base, "/images/generations")
+
+    def _linkai_size(self, request: _ImageRequest) -> str:
+        size = str(request.size or "").strip().lower()
+        if re.fullmatch(r"\d{3,5}x\d{3,5}", size):
+            return size
+        fallback = {"1K": "1024x1024", "2K": "2048x2048", "4K": "4096x4096"}
+        normalised = _normalise_resolution(request.resolution or request.size)
+        return fallback.get(normalised, "1024x1024")
+
+    @staticmethod
+    def _response_json(response: httpx.Response) -> dict[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    @classmethod
+    def _linkai_task_id(cls, payload: Any) -> str | None:
+        if isinstance(payload, dict):
+            direct = payload.get("task_id")
+            if isinstance(direct, str) and direct.strip():
+                return direct.strip()
+            for value in payload.values():
+                task_id = cls._linkai_task_id(value)
+                if task_id:
+                    return task_id
+        elif isinstance(payload, list):
+            for value in payload:
+                task_id = cls._linkai_task_id(value)
+                if task_id:
+                    return task_id
+        return None
+
+    @classmethod
+    def _linkai_value(cls, payload: Any, name: str) -> Any:
+        if isinstance(payload, dict):
+            if name in payload:
+                return payload[name]
+            for value in payload.values():
+                found = cls._linkai_value(value, name)
+                if found is not None:
+                    return found
+        elif isinstance(payload, list):
+            for value in payload:
+                found = cls._linkai_value(value, name)
+                if found is not None:
+                    return found
+        return None
+
+    def _linkai_task_status_url(self) -> str:
+        base = self._base_url().rstrip("/")
+        marker = "/v1/images/generations"
+        if marker in base:
+            base = base.split(marker, 1)[0]
+        return _append_v1(base, "/skills/task-status")
+
+    def _poll_linkai_task(self, task_id: str) -> dict[str, Any]:
+        deadline = time.monotonic() + max(30.0, self.timeout)
+        with self._client() as client:
+            while True:
+                response = client.get(
+                    self._linkai_task_status_url(),
+                    params={"task_id": task_id},
+                    headers=self._auth_headers(),
+                )
+                response.raise_for_status()
+                payload = self._response_json(response)
+                final = self._linkai_value(payload, "is_final") is True
+                state = str(self._linkai_value(payload, "state") or "").lower()
+                if final:
+                    result_url = self._linkai_value(payload, "result_url")
+                    urls = (
+                        [result_url]
+                        if isinstance(result_url, str)
+                        else [url for url in result_url or [] if isinstance(url, str)]
+                    )
+                    if state == "success" and urls:
+                        return {"data": [{"url": url} for url in urls], "task": payload}
+                    detail = str(
+                        self._linkai_value(payload, "message")
+                        or self._linkai_value(payload, "error")
+                        or state
+                    )
+                    raise ImageGenerationError(f"LingkeAI task failed: {detail}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ImageGenerationError(
+                        f"LingkeAI task {task_id} did not finish before timeout"
+                    )
+                time.sleep(min(5.0, remaining))
 
     def _openai_edit_image_field(self) -> str:
         """Multipart field name for OpenAI-compatible image edits.
@@ -1157,6 +1292,8 @@ class UniversalImageGenerationAdapter:
         if self.adapter == "gemini" or self.adapter == "gemini_openai":
             return "gemini-2.5-flash-image-preview"
         if self.adapter == "chatgpt2api":
+            return "gpt-image-2"
+        if self.adapter == "linkai":
             return "gpt-image-2"
         if self.adapter == "volcengine_ark":
             return "doubao-seedream-5.0-lite"

@@ -1,5 +1,8 @@
 packages:
   - 'apps/web'
   - 'apps/marketing'
-  - 'apps/api-types'   # openapi-typescript generated types
+  - 'apps/api-types' # openapi-typescript generated types
   - 'packages/*'
+allowBuilds:
+  '@biomejs/biome': true
+  canvas: false

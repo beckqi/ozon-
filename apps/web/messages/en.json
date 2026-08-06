@@ -2,6 +2,7 @@
   "welcome": "Viskit Studio · Workbench",
   "sidebar": {
     "dashboard": "Dashboard",
+    "mvp": "Main Image MVP",
     "catalog": "Catalog",
     "newKit": "New Kit",
     "templates": "Templates",

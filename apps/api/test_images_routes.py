@@ -188,7 +188,10 @@ class ImagesRoutePersistenceTest(unittest.TestCase):
             return original_import(name, globals, locals, fromlist, level)
 
         ocr_mod._engine = None
-        with patch("builtins.__import__", fake_import):
+        with (
+            patch("builtins.__import__", fake_import),
+            patch.object(ocr_mod, "_find_external_python", return_value=None),
+        ):
             with self.assertRaises(OcrUnavailableError):
                 ocr_mod.detect_text_boxes(b"not-an-image")
         ocr_mod._engine = None

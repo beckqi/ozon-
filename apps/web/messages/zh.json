@@ -2,6 +2,7 @@
   "welcome": "Viskit Studio · 工作台",
   "sidebar": {
     "dashboard": "总览",
+    "mvp": "主图试洗",
     "catalog": "目录",
     "newKit": "新建套包",
     "templates": "模板",
