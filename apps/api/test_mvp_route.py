@@ -24,6 +24,12 @@ def _png_bytes(color: tuple[int, int, int] = (235, 74, 65)) -> bytes:
     return output.getvalue()
 
 
+def _mask_bytes(value: int = 255) -> bytes:
+    output = io.BytesIO()
+    Image.new("L", (32, 32), value).save(output, format="PNG")
+    return output.getvalue()
+
+
 class MvpRouteTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -46,6 +52,14 @@ class MvpRouteTest(unittest.TestCase):
             mvp_route, "_detect_texts_safely", return_value=("unavailable", [])
         )
         self.ocr_patcher.start()
+        self.foreground_patcher = patch.object(
+            mvp_route,
+            "extract_foreground_mask",
+            return_value=mvp_route.ForegroundMask(
+                png_bytes=_mask_bytes(), coverage=0.42, method="test-mask"
+            ),
+        )
+        self.foreground_patcher.start()
         app = FastAPI()
         app.include_router(mvp_route.router)
         self.client_context = TestClient(app)
@@ -53,6 +67,7 @@ class MvpRouteTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.client_context.__exit__(None, None, None)
+        self.foreground_patcher.stop()
         self.ocr_patcher.stop()
         self.preflight_patcher.stop()
         mvp_route._JOBS.clear()
@@ -101,6 +116,11 @@ class MvpRouteTest(unittest.TestCase):
         self.assertEqual(terminal["count"], 1)
         self.assertEqual(len(terminal["output_urls"]), 1)
         self.assertTrue(terminal["identity_lock"])
+        self.assertEqual(terminal["identity_lock_mode"], "pixel")
+        self.assertEqual(terminal["identity_lock_coverage"], 0.42)
+        mask = self.client.get(str(terminal["mask_url"]))
+        self.assertEqual(mask.status_code, 200)
+        self.assertTrue(mask.content.startswith(b"\x89PNG"))
         self.assertIn(terminal["ocr"]["status"], {"ready", "empty", "unavailable"})
         self.assertEqual(len(terminal["quality_scores"]), 1)
         self.assertEqual(terminal["quality_scores"][0]["index"], 1)
@@ -116,6 +136,43 @@ class MvpRouteTest(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["pixel_size"], "2048x2048")
         self.assertEqual(run.call_args.kwargs["generation_mode"], "edit")
         self.assertIn("images", run.call_args.kwargs["declared_params"])
+
+    def test_analyzes_image_without_api_key(self) -> None:
+        with patch.object(
+            mvp_route,
+            "_detect_texts_safely",
+            return_value=("ready", ["原始卖点", "500ml"]),
+        ):
+            response = self.client.post(
+                "/api/mvp/analyze",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+        self.assertEqual(response.json()["texts"], ["原始卖点", "500ml"])
+        self.assertFalse(response.json()["confirmed"])
+
+    def test_confirmed_ocr_text_replaces_automatic_ocr_for_generation(self) -> None:
+        confirmed = ["用户修改后的卖点", "规格 2 件装"]
+        with patch.object(mvp_route, "_generate_linkai_sync", return_value=_png_bytes()) as run:
+            response = self.client.post(
+                "/api/mvp/generate",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+                data={
+                    "api_key": "sk-valid-enough-key",
+                    "ocr_texts_json": json.dumps(confirmed, ensure_ascii=False),
+                },
+            )
+            self.assertEqual(response.status_code, 202)
+            terminal = self._wait_for_terminal(response.json()["job_id"])
+
+        self.assertTrue(terminal["ocr"]["confirmed"])
+        self.assertEqual(terminal["ocr"]["texts"], confirmed)
+        self.assertTrue(terminal["text_rendered"])
+        self.assertIn("用户修改后的卖点", run.call_args.kwargs["prompt"])
+        self.assertIn("规格 2 件装", run.call_args.kwargs["prompt"])
+        self.assertIn("不要绘制任何可见文字", run.call_args.kwargs["prompt"])
 
     def test_generates_up_to_ten_separate_results(self) -> None:
         key = "sk-linkai-test-secret-multiple"

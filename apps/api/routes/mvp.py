@@ -25,7 +25,14 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
 from apps.api.lib.generation_jobs import imagegen_output_dir
+from services.editor.foreground import (
+    ForegroundMask,
+    ForegroundUnavailableError,
+    composite_locked_product,
+    extract_foreground_mask,
+)
 from services.editor.image_quality import ImageQualityResult, score_generated_image
+from services.editor.text_layout import render_confirmed_texts
 from services.providers._http import make_session
 from services.providers.image_generation import UniversalImageGenerationAdapter
 
@@ -59,6 +66,11 @@ class _MvpJob:
     output_paths: list[Path] = field(default_factory=list)
     recognized_texts: list[str] = field(default_factory=list)
     ocr_status: MvpOcrStatus = "pending"
+    ocr_confirmed: bool = False
+    identity_lock_mode: Literal["prompt", "pixel"] = "prompt"
+    identity_lock_coverage: float | None = None
+    mask_path: Path | None = None
+    text_rendered: bool = False
     quality_scores: list[ImageQualityResult] = field(default_factory=list)
     error_message: str | None = None
 
@@ -66,6 +78,7 @@ class _MvpJob:
 class MvpOcrOut(BaseModel):
     status: MvpOcrStatus
     texts: list[str]
+    confirmed: bool = False
 
 
 class MvpQualityOut(BaseModel):
@@ -91,6 +104,10 @@ class MvpJobOut(BaseModel):
     ocr: MvpOcrOut
     quality_scores: list[MvpQualityOut]
     identity_lock: bool
+    identity_lock_mode: Literal["prompt", "pixel"]
+    identity_lock_coverage: float | None
+    mask_url: str | None
+    text_rendered: bool
     error_message: str | None
     effective_prompt: str
     style: str
@@ -168,7 +185,11 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
         source_url=f"/api/mvp/jobs/{job.job_id}/source",
         output_url=output_urls[0] if output_urls else None,
         output_urls=output_urls,
-        ocr=MvpOcrOut(status=job.ocr_status, texts=job.recognized_texts),
+        ocr=MvpOcrOut(
+            status=job.ocr_status,
+            texts=job.recognized_texts,
+            confirmed=job.ocr_confirmed,
+        ),
         quality_scores=[
             MvpQualityOut(
                 index=index,
@@ -183,6 +204,10 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
             for index, score in enumerate(job.quality_scores, start=1)
         ],
         identity_lock=True,
+        identity_lock_mode=job.identity_lock_mode,
+        identity_lock_coverage=job.identity_lock_coverage,
+        mask_url=f"/api/mvp/jobs/{job.job_id}/mask" if job.mask_path else None,
+        text_rendered=job.text_rendered,
         error_message=job.error_message,
         effective_prompt=job.prompt,
         style=job.style,
@@ -218,14 +243,47 @@ def _detect_texts_safely(image_bytes: bytes) -> tuple[MvpOcrStatus, list[str]]:
     return ("ready" if texts else "empty"), texts
 
 
-def _append_ocr_guard(prompt: str, texts: list[str]) -> str:
+def _append_ocr_guard(prompt: str, texts: list[str], *, confirmed: bool = False) -> str:
     if not texts:
         return prompt
     protected = "；".join(texts)
+    if confirmed:
+        return (
+            f"{prompt}\n用户确认的最终上图文案：{protected}\n"
+            "生成底图时不要绘制任何可见文字、字母、数字或乱码，并为后处理文字排版预留干净区域；"
+            "确认文案将由程序在生成后精确排版。"
+        )
     return (
         f"{prompt}\nOCR 识别出的受保护原文：{protected}\n"
         "这些文字只允许保持原样或从画面中移除，不得错写、改写或编造近似文字。"
     )
+
+
+def _parse_confirmed_texts(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    try:
+        raw = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="确认文案格式错误") from exc
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=422, detail="确认文案必须是文字列表")
+
+    texts: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise HTTPException(status_code=422, detail="确认文案只能包含文字")
+        text = item.strip()
+        if not text or text in seen:
+            continue
+        if len(text) > 200:
+            raise HTTPException(status_code=422, detail="单条确认文案不能超过 200 字")
+        seen.add(text)
+        texts.append(text)
+    if len(texts) > 30 or sum(len(text) for text in texts) > 4_000:
+        raise HTTPException(status_code=422, detail="确认文案数量或总长度超出限制")
+    return texts
 
 
 def _build_prompt(
@@ -735,6 +793,7 @@ async def _run_job(
     resolution: str,
     quality: str,
     count: int,
+    confirmed_texts: list[str] | None,
 ) -> None:
     try:
         async with _RUNNING_LIMIT:
@@ -742,17 +801,38 @@ async def _run_job(
             job.progress = 15
             job.stage = "ocr"
             job.stage_label = "正在识别并锁定原图文案"
-            ocr_status, recognized_texts = await asyncio.to_thread(
-                _detect_texts_safely, image_bytes
-            )
+            if confirmed_texts is None:
+                ocr_status, recognized_texts = await asyncio.to_thread(
+                    _detect_texts_safely, image_bytes
+                )
+            else:
+                ocr_status = "ready" if confirmed_texts else "empty"
+                recognized_texts = confirmed_texts
+                job.ocr_confirmed = True
             job.ocr_status = ocr_status
             job.recognized_texts = recognized_texts
-            job.prompt = _append_ocr_guard(job.prompt, recognized_texts)
+            job.prompt = _append_ocr_guard(
+                job.prompt, recognized_texts, confirmed=job.ocr_confirmed
+            )
 
             job.progress = 24
             job.stage = "segment"
-            job.stage_label = "正在建立商品身份与结构保护规则"
-            await asyncio.sleep(0)
+            job.stage_label = "正在分离商品主体并建立像素锁定"
+            foreground_mask: ForegroundMask | None = None
+            if job.fidelity == "strict" and job.angle == "original":
+                try:
+                    foreground_mask = await asyncio.to_thread(
+                        extract_foreground_mask, image_bytes
+                    )
+                    mask_path = job.source_path.parent / "product-mask.png"
+                    mask_path.write_bytes(foreground_mask.png_bytes)
+                    job.mask_path = mask_path
+                    job.identity_lock_mode = "pixel"
+                    job.identity_lock_coverage = foreground_mask.coverage
+                except ForegroundUnavailableError:
+                    job.identity_lock_mode = "prompt"
+            else:
+                await asyncio.sleep(0)
 
             job.progress = 29
             job.stage = "segment"
@@ -792,9 +872,27 @@ async def _run_job(
 
                 job.progress = max(job.progress, item_end - 1)
                 job.stage = "compose"
-                job.stage_label = f"正在保存第 {item_number}/{count} 张结果"
+                job.stage_label = f"正在合成并保存第 {item_number}/{count} 张结果"
+                final_result = result
+                if foreground_mask is not None:
+                    final_result = await asyncio.to_thread(
+                        composite_locked_product,
+                        image_bytes,
+                        result,
+                        foreground_mask.png_bytes,
+                    )
+                if job.ocr_confirmed and job.recognized_texts:
+                    final_result = await asyncio.to_thread(
+                        render_confirmed_texts,
+                        final_result,
+                        job.recognized_texts,
+                        mask_png_bytes=(
+                            foreground_mask.png_bytes if foreground_mask else None
+                        ),
+                    )
+                    job.text_rendered = True
                 output_path = job.source_path.parent / f"result-{item_number:02d}.png"
-                await asyncio.to_thread(_save_output_png, result, output_path)
+                await asyncio.to_thread(_save_output_png, final_result, output_path)
                 job.output_paths.append(output_path)
 
                 job.stage = "quality"
@@ -802,12 +900,12 @@ async def _run_job(
                 output_texts: list[str] = []
                 if job.ocr_status == "ready":
                     _output_ocr_status, output_texts = await asyncio.to_thread(
-                        _detect_texts_safely, result
+                        _detect_texts_safely, final_result
                     )
                 score = await asyncio.to_thread(
                     score_generated_image,
                     image_bytes,
-                    result,
+                    final_result,
                     source_texts=job.recognized_texts,
                     output_texts=output_texts,
                 )
@@ -833,6 +931,16 @@ async def _run_job(
         api_key = ""
 
 
+@router.post("/analyze", response_model=MvpOcrOut)
+async def analyze_mvp_image(
+    image: Annotated[UploadFile, File(description="待识别商品主图")],
+) -> MvpOcrOut:
+    image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
+    _inspect_image(image_bytes, image.content_type)
+    status, texts = await asyncio.to_thread(_detect_texts_safely, image_bytes)
+    return MvpOcrOut(status=status, texts=texts, confirmed=False)
+
+
 @router.post("/generate", response_model=MvpJobOut, status_code=202)
 async def create_mvp_generation(
     image: Annotated[UploadFile, File(description="商品主图")],
@@ -844,6 +952,7 @@ async def create_mvp_generation(
     resolution: Annotated[str, Form()] = "2K",
     quality: Annotated[str, Form()] = "medium",
     count: Annotated[int, Form(ge=1, le=10)] = 1,
+    ocr_texts_json: Annotated[str | None, Form(max_length=12_000)] = None,
 ) -> MvpJobOut:
     clean_key = _normalise_api_key(api_key)
     if len(clean_key) < 8 or len(clean_key) > 512:
@@ -860,6 +969,7 @@ async def create_mvp_generation(
     clean_count = int(count)
     if not 1 <= clean_count <= 10:
         raise HTTPException(status_code=422, detail="count 必须在 1 到 10 之间")
+    confirmed_texts = _parse_confirmed_texts(ocr_texts_json)
 
     image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
     mime_type, extension = _inspect_image(image_bytes, image.content_type)
@@ -898,6 +1008,7 @@ async def create_mvp_generation(
             resolution=clean_resolution,
             quality=clean_quality,
             count=clean_count,
+            confirmed_texts=confirmed_texts,
         )
     )
     _TASKS[job_id] = task
@@ -921,6 +1032,18 @@ def get_mvp_source(job_id: str) -> FileResponse:
     return FileResponse(
         job.source_path,
         media_type=job.source_mime,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/jobs/{job_id}/mask")
+def get_mvp_mask(job_id: str) -> FileResponse:
+    job = _JOBS.get(job_id)
+    if job is None or job.mask_path is None or not job.mask_path.is_file():
+        raise HTTPException(status_code=404, detail="商品锁定蒙版不存在")
+    return FileResponse(
+        job.mask_path,
+        media_type="image/png",
         headers={"Cache-Control": "no-store"},
     )
 

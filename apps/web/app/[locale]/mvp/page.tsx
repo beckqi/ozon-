@@ -7,11 +7,14 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileText,
   ImagePlus,
   LoaderCircle,
+  Plus,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UploadCloud,
 } from 'lucide-react';
 import * as React from 'react';
@@ -22,6 +25,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useMvpGeneration } from '@/hooks/use-mvp-generation';
+import { useMvpOcr } from '@/hooks/use-mvp-ocr';
 import type { MvpJobStage, MvpQualityScore } from '@/lib/mvp/api';
 import { cn } from '@/lib/utils';
 
@@ -101,6 +105,7 @@ export default function MvpPage() {
   const [fileError, setFileError] = React.useState<string | null>(null);
   const [isDragging, setIsDragging] = React.useState(false);
   const generation = useMvpGeneration();
+  const ocr = useMvpOcr();
 
   React.useEffect(() => {
     const stored = window.localStorage.getItem(API_KEY_STORAGE_KEY);
@@ -143,14 +148,15 @@ export default function MvpPage() {
       if (error) return;
       generation.reset();
       setImage(next);
+      void ocr.analyze(next);
     },
-    [generation.reset]
+    [generation.reset, ocr.analyze]
   );
 
   const handleSubmit = React.useCallback(
     (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
-      if (!image || !apiKey.trim() || isBusy) return;
+      if (!image || !apiKey.trim() || isBusy || ocr.phase === 'loading') return;
       void generation.start({
         image,
         apiKey: apiKey.trim(),
@@ -161,9 +167,23 @@ export default function MvpPage() {
         resolution: '2K',
         quality: 'medium',
         count,
+        ocrTexts:
+          ocr.phase === 'ready' ? ocr.texts.map((text) => text.trim()).filter(Boolean) : undefined,
       });
     },
-    [angle, apiKey, count, fidelity, generation.start, image, isBusy, prompt, style]
+    [
+      angle,
+      apiKey,
+      count,
+      fidelity,
+      generation.start,
+      image,
+      isBusy,
+      ocr.phase,
+      ocr.texts,
+      prompt,
+      style,
+    ]
   );
 
   const handleReset = React.useCallback(() => {
@@ -173,9 +193,10 @@ export default function MvpPage() {
 
   const clearImage = React.useCallback(() => {
     generation.reset();
+    ocr.reset();
     setImage(null);
     setFileError(null);
-  }, [generation.reset]);
+  }, [generation.reset, ocr.reset]);
 
   const clearSavedApiKey = React.useCallback(() => {
     window.localStorage.removeItem(API_KEY_STORAGE_KEY);
@@ -366,7 +387,119 @@ export default function MvpPage() {
 
               <Card>
                 <CardHeader>
-                  <CardTitle>2. 生成偏好</CardTitle>
+                  <div className="flex items-start justify-between gap-s-3">
+                    <div>
+                      <CardTitle>2. 文案确认（可编辑）</CardTitle>
+                      <CardDescription className="mt-s-1">
+                        识别后可修改、删除或新增，生成时以这里的文字为准
+                      </CardDescription>
+                    </div>
+                    <FileText aria-hidden="true" className="h-5 w-5 text-accent" />
+                  </div>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-s-3">
+                  {!image ? (
+                    <p className="rounded-std border border-dashed border-border-strong bg-surface-02 p-s-4 text-center text-xs leading-5 text-ink-muted">
+                      上传商品图后会自动识别图片文字。
+                    </p>
+                  ) : ocr.phase === 'loading' ? (
+                    <div className="flex items-center gap-s-3 rounded-std border border-border-subtle bg-surface-02 p-s-3 text-sm text-ink-secondary">
+                      <LoaderCircle
+                        aria-hidden="true"
+                        className="h-4 w-4 animate-spin text-accent"
+                      />
+                      正在调用本机 OCR 识别文字…
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-s-3">
+                        <div className="flex items-center gap-s-2">
+                          <Badge variant="secondary">
+                            {ocr.texts.length > 0
+                              ? `识别 ${ocr.texts.length} 条`
+                              : '没有识别到文字'}
+                          </Badge>
+                          {ocr.phase === 'unavailable' ? (
+                            <span className="text-xs text-warning">OCR 暂不可用</span>
+                          ) : null}
+                        </div>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() => void ocr.analyze(image)}
+                        >
+                          <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                          重新识别
+                        </Button>
+                      </div>
+
+                      {ocr.texts.length > 0 ? (
+                        <div className="flex flex-col gap-s-2">
+                          {ocr.items.map((item, index) => (
+                            <div key={item.id} className="flex items-center gap-s-2">
+                              <span className="w-6 shrink-0 text-center font-mono text-[11px] text-ink-muted">
+                                {index + 1}
+                              </span>
+                              <input
+                                type="text"
+                                value={item.value}
+                                maxLength={200}
+                                disabled={isBusy}
+                                aria-label={`文案 ${index + 1}`}
+                                className={fieldClassName}
+                                onChange={(event) =>
+                                  ocr.updateText(item.id, event.currentTarget.value)
+                                }
+                              />
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                disabled={isBusy}
+                                aria-label={`删除文案 ${index + 1}`}
+                                onClick={() => ocr.removeText(item.id)}
+                              >
+                                <Trash2 aria-hidden="true" className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs leading-5 text-ink-muted">
+                          如果图片本身没有文字可以直接生成；也可以手动添加需要展示的新文案。
+                        </p>
+                      )}
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isBusy || ocr.texts.length >= 30}
+                        className="self-start"
+                        onClick={ocr.addText}
+                      >
+                        <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+                        新增文案
+                      </Button>
+
+                      {ocr.errorMessage ? (
+                        <p className="text-xs leading-5 text-danger" role="alert">
+                          {ocr.errorMessage}
+                        </p>
+                      ) : null}
+                      <p className="text-xs leading-5 text-ink-muted">
+                        修改后的文字会加入生成保护词，并作为结果文案准确率的比较基准。
+                      </p>
+                    </>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>3. 生成偏好</CardTitle>
                   <CardDescription>先用少量参数验证 GPT Image 2 的实际效果</CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-s-4">
@@ -504,15 +637,19 @@ export default function MvpPage() {
                   <Button
                     type="submit"
                     size="lg"
-                    disabled={!image || !apiKey.trim() || isBusy}
+                    disabled={!image || !apiKey.trim() || isBusy || ocr.phase === 'loading'}
                     className="w-full"
                   >
-                    {isBusy ? (
+                    {isBusy || ocr.phase === 'loading' ? (
                       <LoaderCircle aria-hidden="true" className="h-4 w-4 animate-spin" />
                     ) : (
                       <Sparkles aria-hidden="true" className="h-4 w-4" />
                     )}
-                    {isBusy ? `正在生成 ${count} 张，请稍候` : `开始生成 ${count} 张主图`}
+                    {ocr.phase === 'loading'
+                      ? '正在识别文字'
+                      : isBusy
+                        ? `正在生成 ${count} 张，请稍候`
+                        : `开始生成 ${count} 张主图`}
                   </Button>
                 </CardContent>
               </Card>
@@ -780,26 +917,49 @@ export default function MvpPage() {
                   {generation.snapshot ? (
                     <div className="mt-s-4 grid gap-s-3 rounded-std border border-border-subtle bg-surface-02 p-s-4 sm:grid-cols-[180px_1fr]">
                       <div>
-                        <div className="flex items-center gap-s-2">
+                        <div className="flex flex-wrap items-center gap-s-2">
                           <ShieldCheck aria-hidden="true" className="h-4 w-4 text-accent" />
                           <p className="text-sm font-medium text-ink-primary">商品锁定</p>
+                          <Badge
+                            className={
+                              generation.snapshot.identity_lock_mode === 'pixel'
+                                ? 'border-success/30 bg-success/10 text-success'
+                                : undefined
+                            }
+                            variant="secondary"
+                          >
+                            {generation.snapshot.identity_lock_mode === 'pixel'
+                              ? '原商品像素锁定'
+                              : 'AI 规则锁定'}
+                          </Badge>
                         </div>
                         <p className="mt-s-2 text-xs leading-5 text-ink-muted">
-                          已启用商品身份、结构、包装、颜色和数量保护规则。
+                          {generation.snapshot.identity_lock_mode === 'pixel'
+                            ? `已将原商品像素合成回结果，主体覆盖约 ${Math.round(
+                                (generation.snapshot.identity_lock_coverage ?? 0) * 100
+                              )}%。`
+                            : '已启用商品身份、结构、包装、颜色和数量保护规则。'}
                         </p>
                       </div>
                       <div className="border-t border-border-subtle pt-s-3 sm:border-l sm:border-t-0 sm:pl-s-4 sm:pt-0">
                         <div className="flex flex-wrap items-center gap-s-2">
                           <p className="text-sm font-medium text-ink-primary">文案保护</p>
                           <Badge variant="secondary">
-                            {generation.snapshot.ocr.status === 'ready'
-                              ? `识别 ${generation.snapshot.ocr.texts.length} 条`
-                              : generation.snapshot.ocr.status === 'unavailable'
-                                ? 'OCR 待安装'
-                                : generation.snapshot.ocr.status === 'empty'
-                                  ? '未发现文案'
-                                  : '识别中'}
+                            {generation.snapshot.ocr.confirmed
+                              ? `已确认 ${generation.snapshot.ocr.texts.length} 条`
+                              : generation.snapshot.ocr.status === 'ready'
+                                ? `识别 ${generation.snapshot.ocr.texts.length} 条`
+                                : generation.snapshot.ocr.status === 'unavailable'
+                                  ? 'OCR 待安装'
+                                  : generation.snapshot.ocr.status === 'empty'
+                                    ? '未发现文案'
+                                    : '识别中'}
                           </Badge>
+                          {generation.snapshot.text_rendered ? (
+                            <Badge className="border-success/30 bg-success/10 text-success">
+                              程序精确排版
+                            </Badge>
+                          ) : null}
                         </div>
                         {generation.snapshot.ocr.texts.length > 0 ? (
                           <div className="mt-s-2 flex flex-wrap gap-s-2">

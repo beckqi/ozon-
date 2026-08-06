@@ -19,11 +19,13 @@ export interface MvpGenerateInput {
   resolution?: '1K' | '2K' | '4K';
   quality?: 'low' | 'medium' | 'high';
   count: number;
+  ocrTexts?: string[];
 }
 
 export interface MvpOcrSnapshot {
   status: 'pending' | 'ready' | 'empty' | 'unavailable';
   texts: string[];
+  confirmed: boolean;
 }
 
 export interface MvpQualityScore {
@@ -49,6 +51,10 @@ export interface MvpJobSnapshot {
   ocr: MvpOcrSnapshot;
   quality_scores: MvpQualityScore[];
   identity_lock: boolean;
+  identity_lock_mode: 'prompt' | 'pixel';
+  identity_lock_coverage: number | null;
+  mask_url: string | null;
+  text_rendered: boolean;
   error: string | null;
 }
 
@@ -170,7 +176,7 @@ function normalizeOcr(value: unknown): MvpOcrSnapshot {
         (item): item is string => typeof item === 'string' && Boolean(item.trim())
       )
     : [];
-  return { status, texts };
+  return { status, texts, confirmed: record.confirmed === true };
 }
 
 function normalizeQualityScores(value: unknown): MvpQualityScore[] {
@@ -229,6 +235,9 @@ export async function createMvpJob(
   form.append('resolution', input.resolution ?? '2K');
   form.append('quality', input.quality ?? 'medium');
   form.append('count', String(Math.max(1, Math.min(10, Math.round(input.count)))));
+  if (input.ocrTexts !== undefined) {
+    form.append('ocr_texts_json', JSON.stringify(input.ocrTexts));
+  }
 
   const response = await fetch(`${baseUrl}/api/mvp/generate`, {
     method: 'POST',
@@ -243,6 +252,18 @@ export async function createMvpJob(
     job_id: jobId,
     status: normalizeStatus(body.status),
   };
+}
+
+export async function analyzeMvpImage(image: File, signal?: AbortSignal): Promise<MvpOcrSnapshot> {
+  const form = new FormData();
+  form.append('image', image, image.name);
+  const response = await fetch(`${baseUrl}/api/mvp/analyze`, {
+    method: 'POST',
+    body: form,
+    signal,
+  });
+  const body = await readJsonOrThrow(response, '识别图片文字失败');
+  return normalizeOcr(body);
 }
 
 export async function fetchMvpJob(jobId: string, signal?: AbortSignal): Promise<MvpJobSnapshot> {
@@ -271,6 +292,14 @@ export async function fetchMvpJob(jobId: string, signal?: AbortSignal): Promise<
     ocr: normalizeOcr(body.ocr),
     quality_scores: normalizeQualityScores(body.quality_scores),
     identity_lock: body.identity_lock === true,
+    identity_lock_mode: body.identity_lock_mode === 'pixel' ? 'pixel' : 'prompt',
+    identity_lock_coverage:
+      typeof body.identity_lock_coverage === 'number' &&
+      Number.isFinite(body.identity_lock_coverage)
+        ? Math.max(0, Math.min(1, body.identity_lock_coverage))
+        : null,
+    mask_url: resolveImageUrl(body.mask_url),
+    text_rendered: body.text_rendered === true,
     error: asString(body.error) ?? asString(body.error_message),
   };
 }
