@@ -182,6 +182,25 @@ export default function MvpPage() {
     [generation.reset, ocr.analyze]
   );
 
+  const reuseHistorySource = React.useCallback(
+    async (job: MvpJobSnapshot) => {
+      if (!job.source_url || isBusy) return;
+      try {
+        const response = await fetch(job.source_url, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        const mime = ACCEPTED_IMAGE_TYPES.has(blob.type) ? blob.type : 'image/png';
+        const extension = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1];
+        const file = new File([blob], `history-${job.job_id}.${extension}`, { type: mime });
+        selectImage(file);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {
+        setFileError('无法读取这条历史任务的原图，请重新上传。');
+      }
+    },
+    [isBusy, selectImage]
+  );
+
   const handleSubmit = React.useCallback(
     (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -1129,19 +1148,34 @@ export default function MvpPage() {
                                 <span className="font-mono text-xs text-ink-secondary">
                                   {job.quality_scores[0]?.overall ?? '--'} 分
                                 </span>
-                                {job.archive_url ? (
-                                  <a
-                                    href={job.archive_url}
-                                    download
-                                    className={cn(
-                                      buttonVariants({ variant: 'ghost', size: 'sm' }),
-                                      'h-7 px-s-2'
-                                    )}
-                                  >
-                                    <Download aria-hidden="true" className="h-3.5 w-3.5" />
-                                    下载
-                                  </a>
-                                ) : null}
+                                <div className="flex items-center gap-1">
+                                  {job.source_url ? (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-7 px-s-2"
+                                      disabled={isBusy}
+                                      onClick={() => void reuseHistorySource(job)}
+                                    >
+                                      <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                                      使用原图
+                                    </Button>
+                                  ) : null}
+                                  {job.archive_url ? (
+                                    <a
+                                      href={job.archive_url}
+                                      download
+                                      className={cn(
+                                        buttonVariants({ variant: 'ghost', size: 'sm' }),
+                                        'h-7 px-s-2'
+                                      )}
+                                    >
+                                      <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                                      下载
+                                    </a>
+                                  ) : null}
+                                </div>
                               </div>
                             </div>
                           </article>

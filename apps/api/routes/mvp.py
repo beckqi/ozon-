@@ -313,6 +313,8 @@ def _load_job(job_id: str) -> _MvpJob | None:
     metadata_path = job_dir / "job.json"
     try:
         payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _load_legacy_job(job_id, job_dir)
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(payload, dict) or payload.get("job_id") != job_id:
@@ -371,6 +373,52 @@ def _load_job(job_id: str) -> _MvpJob | None:
         error_message=str(error_message) if error_message else None,
     )
     _JOBS[job_id] = job
+    return job
+
+
+def _load_legacy_job(job_id: str, job_dir: Path) -> _MvpJob | None:
+    """Import pre-history MVP folders so their source images remain reusable."""
+
+    if not job_dir.is_dir():
+        return None
+    source_path = next(
+        (
+            path
+            for suffix in (".png", ".jpg", ".jpeg", ".webp")
+            if (path := job_dir / f"source{suffix}").is_file()
+        ),
+        None,
+    )
+    if source_path is None:
+        return None
+    output_paths = sorted(job_dir.glob("result-*.png"))
+    suffix_mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    succeeded = bool(output_paths)
+    job = _MvpJob(
+        job_id=job_id,
+        status="succeeded" if succeeded else "failed",
+        progress=100 if succeeded else 0,
+        stage="completed" if succeeded else "failed",
+        stage_label="已迁移的历史任务" if succeeded else "历史任务未完成",
+        source_path=source_path,
+        source_mime=suffix_mime.get(source_path.suffix.lower(), "image/png"),
+        prompt="历史任务（自动迁移）",
+        style="clean-studio",
+        angle="original",
+        fidelity="strict",
+        created_at=datetime.fromtimestamp(job_dir.stat().st_mtime, UTC).isoformat(),
+        count=max(1, len(output_paths)),
+        output_paths=output_paths,
+        ocr_status="unavailable",
+        error_message=None if succeeded else "旧任务没有已完成的结果，可复用原图重新生成",
+    )
+    _JOBS[job_id] = job
+    _persist_job(job)
     return job
 
 
@@ -1220,8 +1268,9 @@ def list_mvp_jobs(limit: int = 20) -> list[MvpJobOut]:
     clean_limit = max(1, min(100, limit))
     jobs_root = imagegen_output_dir() / "mvp"
     if jobs_root.is_dir():
-        for metadata_path in jobs_root.glob("mvp_*/job.json"):
-            _load_job(metadata_path.parent.name)
+        for job_dir in jobs_root.glob("mvp_*"):
+            if job_dir.is_dir():
+                _load_job(job_dir.name)
     jobs = sorted(_JOBS.values(), key=lambda job: job.created_at, reverse=True)
     return [_job_out(job) for job in jobs[:clean_limit]]
 

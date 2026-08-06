@@ -268,6 +268,23 @@ class MvpRouteTest(unittest.TestCase):
         self.assertEqual(archive.headers["content-type"], "application/zip")
         self.assertTrue(archive.content.startswith(b"PK"))
 
+    def test_legacy_job_folder_is_imported_for_source_reuse(self) -> None:
+        job_id = "mvp_0123456789abcdef0123456789abcdef"
+        job_dir = Path(os.environ["IMAGEGEN_OUTPUT_DIR"]) / "mvp" / job_id
+        job_dir.mkdir(parents=True)
+        (job_dir / "source.png").write_bytes(_png_bytes())
+        (job_dir / "result-01.png").write_bytes(_png_bytes((10, 20, 30)))
+
+        history = self.client.get("/api/mvp/jobs?limit=10")
+
+        self.assertEqual(history.status_code, 200)
+        self.assertEqual(history.json()[0]["job_id"], job_id)
+        self.assertEqual(history.json()[0]["status"], "succeeded")
+        self.assertTrue((job_dir / "job.json").is_file())
+        source = self.client.get(f"/api/mvp/jobs/{job_id}/source")
+        self.assertEqual(source.status_code, 200)
+        self.assertTrue(source.content.startswith(b"\x89PNG"))
+
     def test_rejects_generation_count_above_ten(self) -> None:
         response = self.client.post(
             "/api/mvp/generate",
