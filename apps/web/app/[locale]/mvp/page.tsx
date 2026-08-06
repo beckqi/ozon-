@@ -26,7 +26,12 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useMvpGeneration } from '@/hooks/use-mvp-generation';
 import { useMvpOcr } from '@/hooks/use-mvp-ocr';
-import type { MvpJobStage, MvpQualityScore } from '@/lib/mvp/api';
+import {
+  type MvpJobSnapshot,
+  type MvpJobStage,
+  type MvpQualityScore,
+  fetchMvpJobs,
+} from '@/lib/mvp/api';
 import { cn } from '@/lib/utils';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -73,6 +78,17 @@ function formatFileSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function formatHistoryDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '时间未知';
+  return new Intl.DateTimeFormat('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
 function stageStatusText(
   phase: ReturnType<typeof useMvpGeneration>['phase'],
   stage: MvpJobStage
@@ -94,6 +110,8 @@ export default function MvpPage() {
   const [rememberApiKey, setRememberApiKey] = React.useState(true);
   const [storedKeyLoaded, setStoredKeyLoaded] = React.useState(false);
   const [count, setCount] = React.useState(1);
+  const [autoRetry, setAutoRetry] = React.useState(false);
+  const [history, setHistory] = React.useState<MvpJobSnapshot[]>([]);
   const [style, setStyle] = React.useState<
     'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion'
   >('promotion');
@@ -132,6 +150,17 @@ export default function MvpPage() {
     return () => URL.revokeObjectURL(objectUrl);
   }, [image]);
 
+  React.useEffect(() => {
+    if (generation.phase !== 'idle' && generation.phase !== 'success') return;
+    const controller = new AbortController();
+    void fetchMvpJobs(8, controller.signal)
+      .then(setHistory)
+      .catch((error: unknown) => {
+        if ((error as { name?: string }).name !== 'AbortError') setHistory([]);
+      });
+    return () => controller.abort();
+  }, [generation.phase]);
+
   const isBusy = generation.phase === 'creating' || generation.phase === 'running';
   const activeStage = generation.snapshot?.stage ?? 'upload';
   const activeStageIndex = STAGES.findIndex((stage) => stage.id === activeStage);
@@ -167,6 +196,7 @@ export default function MvpPage() {
         resolution: '2K',
         quality: 'medium',
         count,
+        autoRetry,
         ocrTexts:
           ocr.phase === 'ready' ? ocr.texts.map((text) => text.trim()).filter(Boolean) : undefined,
       });
@@ -174,6 +204,7 @@ export default function MvpPage() {
     [
       angle,
       apiKey,
+      autoRetry,
       count,
       fidelity,
       generation.start,
@@ -220,7 +251,7 @@ export default function MvpPage() {
           <header className="flex flex-col gap-s-4 border-b border-border-subtle pb-s-5 lg:flex-row lg:items-end lg:justify-between">
             <div className="flex max-w-3xl flex-col gap-s-3">
               <div className="flex flex-wrap items-center gap-s-2">
-                <Badge variant="secondary">MVP 试用版</Badge>
+                <Badge variant="secondary">本地主图工作台</Badge>
                 <Badge variant="outline" className="font-mono">
                   LingkeAI · GPT Image 2
                 </Badge>
@@ -234,9 +265,19 @@ export default function MvpPage() {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-s-2 rounded-std border border-success/30 bg-success/10 px-s-3 py-s-2 text-xs text-ink-secondary">
-              <ShieldCheck aria-hidden="true" className="h-4 w-4 shrink-0 text-success" />
-              API Key 可保存到此浏览器，也可随时一键清除
+            <div className="grid gap-s-2 sm:grid-cols-2 lg:grid-cols-1">
+              <div className="rounded-std border border-accent/30 bg-accent-wash px-s-3 py-s-2">
+                <p className="text-[11px] font-medium uppercase tracking-wide text-accent">
+                  北极星目标
+                </p>
+                <p className="mt-1 text-sm font-medium text-ink-primary">
+                  商品相似度 ≥ 85% · 已确认文案 100%
+                </p>
+              </div>
+              <div className="flex items-center gap-s-2 rounded-std border border-success/30 bg-success/10 px-s-3 py-s-2 text-xs text-ink-secondary">
+                <ShieldCheck aria-hidden="true" className="h-4 w-4 shrink-0 text-success" />
+                API Key 仅存当前浏览器，可随时清除
+              </div>
             </div>
           </header>
 
@@ -500,7 +541,7 @@ export default function MvpPage() {
               <Card>
                 <CardHeader>
                   <CardTitle>3. 生成偏好</CardTitle>
-                  <CardDescription>先用少量参数验证 GPT Image 2 的实际效果</CardDescription>
+                  <CardDescription>生成前确认风格、视角、保真强度与调用成本</CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-s-4">
                   <div className="grid grid-cols-2 gap-s-3">
@@ -604,6 +645,28 @@ export default function MvpPage() {
                     </p>
                   </div>
 
+                  <label
+                    htmlFor="mvp-auto-retry"
+                    className="flex cursor-pointer items-start gap-s-3 rounded-std border border-border-subtle bg-surface-02 p-s-3"
+                  >
+                    <input
+                      id="mvp-auto-retry"
+                      type="checkbox"
+                      checked={autoRetry}
+                      disabled={isBusy}
+                      className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                      onChange={(event) => setAutoRetry(event.currentTarget.checked)}
+                    />
+                    <span>
+                      <span className="block text-sm font-medium text-ink-secondary">
+                        低分自动重试 1 次
+                      </span>
+                      <span className="mt-1 block text-xs leading-5 text-ink-muted">
+                        仅当质检判定“建议重生成”时触发；最多额外调用 {count} 次，可能增加费用。
+                      </span>
+                    </span>
+                  </label>
+
                   <div className="flex flex-col gap-s-2">
                     <label htmlFor="mvp-prompt" className="text-sm font-medium text-ink-secondary">
                       补充要求（可选）
@@ -632,6 +695,11 @@ export default function MvpPage() {
                     <span className="rounded-pill border border-border-subtle px-s-2 py-1">
                       {count} 张生成
                     </span>
+                    {autoRetry ? (
+                      <span className="rounded-pill border border-warning/30 bg-warning/10 px-s-2 py-1 text-warning">
+                        低分自动重试
+                      </span>
+                    ) : null}
                   </div>
 
                   <Button
@@ -763,9 +831,19 @@ export default function MvpPage() {
                       </CardDescription>
                     </div>
                     {outputUrls.length > 0 ? (
-                      <Badge variant="secondary" className="shrink-0">
-                        已生成 {outputUrls.length} 张
-                      </Badge>
+                      <div className="flex shrink-0 items-center gap-s-2">
+                        <Badge variant="secondary">已生成 {outputUrls.length} 张</Badge>
+                        {generation.snapshot?.archive_url ? (
+                          <a
+                            href={generation.snapshot.archive_url}
+                            download
+                            className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                          >
+                            <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                            打包下载
+                          </a>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 </CardHeader>
@@ -809,7 +887,14 @@ export default function MvpPage() {
                               className="overflow-hidden rounded-std border border-border-subtle bg-surface-02"
                             >
                               <figcaption className="flex h-10 items-center justify-between border-b border-border-subtle px-s-3 text-xs text-ink-secondary">
-                                <span>结果 {index + 1}</span>
+                                <span className="flex items-center gap-s-2">
+                                  结果 {index + 1}
+                                  {index === 0 && outputUrls.length > 1 ? (
+                                    <Badge className="border-accent/30 bg-accent-wash text-accent">
+                                      自动优选
+                                    </Badge>
+                                  ) : null}
+                                </span>
                                 <a
                                   href={url}
                                   download={`lingke-result-${index + 1}.png`}
@@ -992,11 +1077,80 @@ export default function MvpPage() {
                       />
                       <p>
                         已完成本地轻量质检和商品锁定。分数用于快速筛选，最终发布前仍请重点检查包装文字、商品数量、接口结构和颜色。
+                        {generation.snapshot?.retry_count
+                          ? ` 本次自动重试 ${generation.snapshot.retry_count} 次，并保留了更高分结果。`
+                          : ''}
                       </p>
                     </div>
                   ) : null}
                 </CardContent>
               </Card>
+
+              {history.length > 0 ? (
+                <Card>
+                  <CardHeader className="pb-s-3">
+                    <CardTitle>本地任务历史</CardTitle>
+                    <CardDescription>
+                      结果和质检信息保存在当前电脑，服务重启后仍可查看和下载
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="grid gap-s-3 sm:grid-cols-2 xl:grid-cols-4">
+                      {history.map((job) => {
+                        const coverUrl = job.output_urls[0] ?? job.source_url;
+                        return (
+                          <article
+                            key={job.job_id}
+                            className="overflow-hidden rounded-std border border-border-subtle bg-surface-02"
+                          >
+                            <div className="flex aspect-square items-center justify-center bg-surface-03 p-s-2">
+                              {coverUrl ? (
+                                <img
+                                  src={coverUrl}
+                                  alt="历史生成任务预览"
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <ImagePlus className="h-6 w-6 text-ink-faint" aria-hidden="true" />
+                              )}
+                            </div>
+                            <div className="space-y-s-2 border-t border-border-subtle p-s-3">
+                              <div className="flex items-center justify-between gap-s-2">
+                                <span className="text-xs text-ink-muted">
+                                  {formatHistoryDate(job.created_at)}
+                                </span>
+                                <Badge variant="secondary">
+                                  {job.status === 'succeeded' || job.status === 'ready'
+                                    ? `${job.output_urls.length} 张`
+                                    : '未完成'}
+                                </Badge>
+                              </div>
+                              <div className="flex items-center justify-between gap-s-2">
+                                <span className="font-mono text-xs text-ink-secondary">
+                                  {job.quality_scores[0]?.overall ?? '--'} 分
+                                </span>
+                                {job.archive_url ? (
+                                  <a
+                                    href={job.archive_url}
+                                    download
+                                    className={cn(
+                                      buttonVariants({ variant: 'ghost', size: 'sm' }),
+                                      'h-7 px-s-2'
+                                    )}
+                                  >
+                                    <Download aria-hidden="true" className="h-3.5 w-3.5" />
+                                    下载
+                                  </a>
+                                ) : null}
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </CardContent>
+                </Card>
+              ) : null}
             </section>
           </div>
         </div>

@@ -109,6 +109,74 @@ components:
         - download_url
       title: AssetOut
       type: object
+    Body_analyze_mvp_image_api_mvp_analyze_post:
+      properties:
+        image:
+          contentMediaType: application/octet-stream
+          description: 待识别商品主图
+          title: Image
+          type: string
+      required:
+        - image
+      title: Body_analyze_mvp_image_api_mvp_analyze_post
+      type: object
+    Body_create_mvp_generation_api_mvp_generate_post:
+      properties:
+        angle:
+          default: original
+          title: Angle
+          type: string
+        api_key:
+          description: LingkeAI API Key
+          title: Api Key
+          type: string
+        auto_retry:
+          default: false
+          title: Auto Retry
+          type: boolean
+        count:
+          default: 1
+          maximum: 10
+          minimum: 1
+          title: Count
+          type: integer
+        fidelity:
+          default: strict
+          title: Fidelity
+          type: string
+        image:
+          contentMediaType: application/octet-stream
+          description: 商品主图
+          title: Image
+          type: string
+        ocr_texts_json:
+          anyOf:
+            - maxLength: 12000
+              type: string
+            - type: 'null'
+          title: Ocr Texts Json
+        prompt:
+          default: ''
+          maxLength: 4000
+          title: Prompt
+          type: string
+        quality:
+          default: medium
+          title: Quality
+          type: string
+        resolution:
+          default: 2K
+          title: Resolution
+          type: string
+        style:
+          default: clean-studio
+          title: Style
+          type: string
+      required:
+        - image
+        - api_key
+      title: Body_create_mvp_generation_api_mvp_generate_post
+      type: object
     ComplianceOut:
       properties:
         advisory:
@@ -1307,6 +1375,201 @@ components:
         - db_kit_id
         - retrieved_bestseller_ids
       title: KitMetaResponse
+      type: object
+    MvpJobOut:
+      properties:
+        angle:
+          title: Angle
+          type: string
+        archive_url:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Archive Url
+        auto_retry:
+          title: Auto Retry
+          type: boolean
+        count:
+          title: Count
+          type: integer
+        created_at:
+          title: Created At
+          type: string
+        effective_prompt:
+          title: Effective Prompt
+          type: string
+        error_message:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Error Message
+        fidelity:
+          title: Fidelity
+          type: string
+        identity_lock:
+          title: Identity Lock
+          type: boolean
+        identity_lock_coverage:
+          anyOf:
+            - type: number
+            - type: 'null'
+          title: Identity Lock Coverage
+        identity_lock_mode:
+          enum:
+            - prompt
+            - pixel
+          title: Identity Lock Mode
+          type: string
+        job_id:
+          title: Job Id
+          type: string
+        mask_url:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Mask Url
+        ocr:
+          $ref: '#/components/schemas/MvpOcrOut'
+        output_url:
+          anyOf:
+            - type: string
+            - type: 'null'
+          title: Output Url
+        output_urls:
+          items:
+            type: string
+          title: Output Urls
+          type: array
+        progress:
+          title: Progress
+          type: integer
+        quality_scores:
+          items:
+            $ref: '#/components/schemas/MvpQualityOut'
+          title: Quality Scores
+          type: array
+        retry_count:
+          title: Retry Count
+          type: integer
+        source_url:
+          title: Source Url
+          type: string
+        stage:
+          title: Stage
+          type: string
+        stage_label:
+          title: Stage Label
+          type: string
+        status:
+          enum:
+            - queued
+            - running
+            - succeeded
+            - failed
+          title: Status
+          type: string
+        style:
+          title: Style
+          type: string
+        text_rendered:
+          title: Text Rendered
+          type: boolean
+      required:
+        - job_id
+        - status
+        - progress
+        - stage
+        - stage_label
+        - source_url
+        - output_url
+        - output_urls
+        - ocr
+        - quality_scores
+        - identity_lock
+        - identity_lock_mode
+        - identity_lock_coverage
+        - mask_url
+        - text_rendered
+        - auto_retry
+        - retry_count
+        - archive_url
+        - error_message
+        - effective_prompt
+        - style
+        - angle
+        - fidelity
+        - count
+        - created_at
+      title: MvpJobOut
+      type: object
+    MvpOcrOut:
+      properties:
+        confirmed:
+          default: false
+          title: Confirmed
+          type: boolean
+        status:
+          enum:
+            - pending
+            - ready
+            - empty
+            - unavailable
+          title: Status
+          type: string
+        texts:
+          items:
+            type: string
+          title: Texts
+          type: array
+      required:
+        - status
+        - texts
+      title: MvpOcrOut
+      type: object
+    MvpQualityOut:
+      properties:
+        color_consistency:
+          title: Color Consistency
+          type: integer
+        decision:
+          enum:
+            - pass
+            - review
+            - replace
+          title: Decision
+          type: string
+        index:
+          title: Index
+          type: integer
+        notes:
+          items:
+            type: string
+          title: Notes
+          type: array
+        overall:
+          title: Overall
+          type: integer
+        product_similarity:
+          title: Product Similarity
+          type: integer
+        text_accuracy:
+          anyOf:
+            - type: integer
+            - type: 'null'
+          title: Text Accuracy
+        visual_change:
+          title: Visual Change
+          type: integer
+      required:
+        - index
+        - overall
+        - product_similarity
+        - color_consistency
+        - visual_change
+        - text_accuracy
+        - decision
+        - notes
+      title: MvpQualityOut
       type: object
     OcrResponse:
       properties:
@@ -3756,6 +4019,243 @@ paths:
       summary: Get Weekly Metrics
       tags:
         - metrics
+  /api/mvp/analyze:
+    post:
+      operationId: analyze_mvp_image_api_mvp_analyze_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_analyze_mvp_image_api_mvp_analyze_post'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MvpOcrOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Analyze Mvp Image
+      tags:
+        - mvp
+  /api/mvp/generate:
+    post:
+      operationId: create_mvp_generation_api_mvp_generate_post
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Body_create_mvp_generation_api_mvp_generate_post'
+        required: true
+      responses:
+        '202':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MvpJobOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Create Mvp Generation
+      tags:
+        - mvp
+  /api/mvp/jobs:
+    get:
+      operationId: list_mvp_jobs_api_mvp_jobs_get
+      parameters:
+        - in: query
+          name: limit
+          required: false
+          schema:
+            default: 20
+            title: Limit
+            type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/MvpJobOut'
+                title: Response List Mvp Jobs Api Mvp Jobs Get
+                type: array
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: List Mvp Jobs
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}:
+    get:
+      operationId: get_mvp_job_api_mvp_jobs__job_id__get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MvpJobOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get Mvp Job
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/archive:
+    get:
+      operationId: download_mvp_archive_api_mvp_jobs__job_id__archive_get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Download Mvp Archive
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/mask:
+    get:
+      operationId: get_mvp_mask_api_mvp_jobs__job_id__mask_get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get Mvp Mask
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/output:
+    get:
+      operationId: get_mvp_output_api_mvp_jobs__job_id__output_get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get Mvp Output
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/outputs/{index}:
+    get:
+      operationId: get_mvp_output_by_index_api_mvp_jobs__job_id__outputs__index__get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+        - in: path
+          name: index
+          required: true
+          schema:
+            title: Index
+            type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get Mvp Output By Index
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/source:
+    get:
+      operationId: get_mvp_source_api_mvp_jobs__job_id__source_get
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get Mvp Source
+      tags:
+        - mvp
   /api/onboarding/needed:
     get:
       description: Return whether onboarding is needed for this workspace.

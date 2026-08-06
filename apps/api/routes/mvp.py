@@ -14,6 +14,7 @@ import json
 import re
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -71,6 +72,8 @@ class _MvpJob:
     identity_lock_coverage: float | None = None
     mask_path: Path | None = None
     text_rendered: bool = False
+    auto_retry: bool = False
+    retry_count: int = 0
     quality_scores: list[ImageQualityResult] = field(default_factory=list)
     error_message: str | None = None
 
@@ -108,6 +111,9 @@ class MvpJobOut(BaseModel):
     identity_lock_coverage: float | None
     mask_url: str | None
     text_rendered: bool
+    auto_retry: bool
+    retry_count: int
+    archive_url: str | None
     error_message: str | None
     effective_prompt: str
     style: str
@@ -208,6 +214,13 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
         identity_lock_coverage=job.identity_lock_coverage,
         mask_url=f"/api/mvp/jobs/{job.job_id}/mask" if job.mask_path else None,
         text_rendered=job.text_rendered,
+        auto_retry=job.auto_retry,
+        retry_count=job.retry_count,
+        archive_url=(
+            f"/api/mvp/jobs/{job.job_id}/archive"
+            if job.status == "succeeded" and job.output_paths
+            else None
+        ),
         error_message=job.error_message,
         effective_prompt=job.prompt,
         style=job.style,
@@ -216,6 +229,153 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
         count=job.count,
         created_at=job.created_at,
     )
+
+
+def _quality_payload(score: ImageQualityResult) -> dict[str, Any]:
+    return {
+        "overall": score.overall,
+        "product_similarity": score.product_similarity,
+        "color_consistency": score.color_consistency,
+        "visual_change": score.visual_change,
+        "text_accuracy": score.text_accuracy,
+        "decision": score.decision,
+        "notes": list(score.notes),
+    }
+
+
+def _persist_job(job: _MvpJob) -> None:
+    """Persist recoverable job metadata without ever including the API key."""
+
+    payload = {
+        "version": 1,
+        "job_id": job.job_id,
+        "status": job.status,
+        "progress": job.progress,
+        "stage": job.stage,
+        "stage_label": job.stage_label,
+        "source_file": job.source_path.name,
+        "source_mime": job.source_mime,
+        "prompt": job.prompt,
+        "style": job.style,
+        "angle": job.angle,
+        "fidelity": job.fidelity,
+        "created_at": job.created_at,
+        "count": job.count,
+        "output_files": [path.name for path in job.output_paths],
+        "recognized_texts": job.recognized_texts,
+        "ocr_status": job.ocr_status,
+        "ocr_confirmed": job.ocr_confirmed,
+        "identity_lock_mode": job.identity_lock_mode,
+        "identity_lock_coverage": job.identity_lock_coverage,
+        "mask_file": job.mask_path.name if job.mask_path else None,
+        "text_rendered": job.text_rendered,
+        "auto_retry": job.auto_retry,
+        "retry_count": job.retry_count,
+        "quality_scores": [_quality_payload(score) for score in job.quality_scores],
+        "error_message": job.error_message,
+    }
+    metadata_path = job.source_path.parent / "job.json"
+    temporary_path = metadata_path.with_suffix(".json.tmp")
+    temporary_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    temporary_path.replace(metadata_path)
+
+
+def _load_quality(value: object) -> ImageQualityResult | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        decision = str(value.get("decision", "review"))
+        if decision not in {"pass", "review", "replace"}:
+            decision = "review"
+        text_accuracy_value = value.get("text_accuracy")
+        text_accuracy = (
+            int(text_accuracy_value) if isinstance(text_accuracy_value, int) else None
+        )
+        return ImageQualityResult(
+            overall=int(value.get("overall", 0)),
+            product_similarity=int(value.get("product_similarity", 0)),
+            color_consistency=int(value.get("color_consistency", 0)),
+            visual_change=int(value.get("visual_change", 0)),
+            text_accuracy=text_accuracy,
+            decision=decision,  # type: ignore[arg-type]
+            notes=tuple(str(note) for note in value.get("notes", []) if str(note)),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_job(job_id: str) -> _MvpJob | None:
+    if re.fullmatch(r"mvp_[0-9a-f]{32}", job_id) is None:
+        return None
+    job_dir = imagegen_output_dir() / "mvp" / job_id
+    metadata_path = job_dir / "job.json"
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("job_id") != job_id:
+        return None
+
+    source_file = Path(str(payload.get("source_file", "source.png"))).name
+    output_files = payload.get("output_files", [])
+    quality_values = payload.get("quality_scores", [])
+    quality_scores = [
+        score
+        for value in quality_values if isinstance(quality_values, list)
+        if (score := _load_quality(value)) is not None
+    ]
+    status = str(payload.get("status", "failed"))
+    if status not in {"queued", "running", "succeeded", "failed"}:
+        status = "failed"
+    error_message = payload.get("error_message")
+    if status in {"queued", "running"}:
+        status = "failed"
+        error_message = "服务曾在生成过程中重启，请使用已保存的设置重新生成"
+
+    mask_file = payload.get("mask_file")
+    job = _MvpJob(
+        job_id=job_id,
+        status=status,  # type: ignore[arg-type]
+        progress=int(payload.get("progress", 0)),
+        stage=str(payload.get("stage", "failed")),
+        stage_label=str(payload.get("stage_label", "历史任务")),
+        source_path=job_dir / source_file,
+        source_mime=str(payload.get("source_mime", "image/png")),
+        prompt=str(payload.get("prompt", "")),
+        style=str(payload.get("style", "clean-studio")),
+        angle=str(payload.get("angle", "original")),
+        fidelity=str(payload.get("fidelity", "strict")),
+        created_at=str(payload.get("created_at", "")),
+        count=int(payload.get("count", 1)),
+        output_paths=[
+            job_dir / Path(str(name)).name
+            for name in output_files
+            if isinstance(output_files, list)
+        ],
+        recognized_texts=[
+            str(text)
+            for text in payload.get("recognized_texts", [])
+            if isinstance(payload.get("recognized_texts"), list) and str(text)
+        ],
+        ocr_status=str(payload.get("ocr_status", "unavailable")),  # type: ignore[arg-type]
+        ocr_confirmed=bool(payload.get("ocr_confirmed", False)),
+        identity_lock_mode=str(payload.get("identity_lock_mode", "prompt")),  # type: ignore[arg-type]
+        identity_lock_coverage=payload.get("identity_lock_coverage"),
+        mask_path=job_dir / Path(str(mask_file)).name if mask_file else None,
+        text_rendered=bool(payload.get("text_rendered", False)),
+        auto_retry=bool(payload.get("auto_retry", False)),
+        retry_count=int(payload.get("retry_count", 0)),
+        quality_scores=quality_scores,
+        error_message=str(error_message) if error_message else None,
+    )
+    _JOBS[job_id] = job
+    return job
+
+
+def _get_job(job_id: str) -> _MvpJob | None:
+    return _JOBS.get(job_id) or _load_job(job_id)
 
 
 def _detect_texts_safely(image_bytes: bytes) -> tuple[MvpOcrStatus, list[str]]:
@@ -847,74 +1007,109 @@ async def _run_job(
                 item_number = index + 1
                 item_start = 32 + int(56 * index / count)
                 item_end = 32 + int(56 * item_number / count)
-                job.progress = item_start
-                job.stage = "generating"
-                job.stage_label = f"GPT Image 2 正在生成第 {item_number}/{count} 张"
-                generation = asyncio.create_task(
-                    asyncio.to_thread(
-                        _generate_linkai_sync,
-                        api_key=api_key,
-                        image_bytes=image_bytes,
-                        image_mime=job.source_mime,
-                        prompt=job.prompt,
-                        pixel_size=preflight.pixel_size,
-                        quality=quality,
-                        generation_mode=preflight.generation_mode,
-                        declared_params=preflight.declared_params,
+                best_result: bytes | None = None
+                best_score: ImageQualityResult | None = None
+                max_attempts = 2 if job.auto_retry else 1
+                for attempt in range(max_attempts):
+                    job.progress = item_start
+                    job.stage = "generating"
+                    retry_label = "（低分重试）" if attempt else ""
+                    job.stage_label = (
+                        f"GPT Image 2 正在生成第 {item_number}/{count} 张{retry_label}"
                     )
-                )
-                while not generation.done():
-                    done, _pending = await asyncio.wait({generation}, timeout=3.0)
-                    if done:
-                        break
-                    job.progress = min(item_end - 2, job.progress + 1)
-                result = await generation
+                    generation = asyncio.create_task(
+                        asyncio.to_thread(
+                            _generate_linkai_sync,
+                            api_key=api_key,
+                            image_bytes=image_bytes,
+                            image_mime=job.source_mime,
+                            prompt=job.prompt,
+                            pixel_size=preflight.pixel_size,
+                            quality=quality,
+                            generation_mode=preflight.generation_mode,
+                            declared_params=preflight.declared_params,
+                        )
+                    )
+                    while not generation.done():
+                        done, _pending = await asyncio.wait(
+                            {generation}, timeout=3.0
+                        )
+                        if done:
+                            break
+                        job.progress = min(item_end - 2, job.progress + 1)
+                    result = await generation
 
-                job.progress = max(job.progress, item_end - 1)
-                job.stage = "compose"
-                job.stage_label = f"正在合成并保存第 {item_number}/{count} 张结果"
-                final_result = result
-                if foreground_mask is not None:
-                    final_result = await asyncio.to_thread(
-                        composite_locked_product,
+                    job.progress = max(job.progress, item_end - 1)
+                    job.stage = "compose"
+                    job.stage_label = (
+                        f"正在合成并质检第 {item_number}/{count} 张结果"
+                    )
+                    final_result = result
+                    if foreground_mask is not None:
+                        final_result = await asyncio.to_thread(
+                            composite_locked_product,
+                            image_bytes,
+                            result,
+                            foreground_mask.png_bytes,
+                        )
+                    if job.ocr_confirmed and job.recognized_texts:
+                        final_result = await asyncio.to_thread(
+                            render_confirmed_texts,
+                            final_result,
+                            job.recognized_texts,
+                            mask_png_bytes=(
+                                foreground_mask.png_bytes if foreground_mask else None
+                            ),
+                        )
+                        job.text_rendered = True
+
+                    job.stage = "quality"
+                    output_texts: list[str] = []
+                    if job.ocr_status == "ready":
+                        _output_ocr_status, output_texts = await asyncio.to_thread(
+                            _detect_texts_safely, final_result
+                        )
+                    score = await asyncio.to_thread(
+                        score_generated_image,
                         image_bytes,
-                        result,
-                        foreground_mask.png_bytes,
-                    )
-                if job.ocr_confirmed and job.recognized_texts:
-                    final_result = await asyncio.to_thread(
-                        render_confirmed_texts,
                         final_result,
-                        job.recognized_texts,
-                        mask_png_bytes=(
-                            foreground_mask.png_bytes if foreground_mask else None
-                        ),
+                        source_texts=job.recognized_texts,
+                        output_texts=output_texts,
                     )
-                    job.text_rendered = True
-                output_path = job.source_path.parent / f"result-{item_number:02d}.png"
-                await asyncio.to_thread(_save_output_png, final_result, output_path)
-                job.output_paths.append(output_path)
+                    if best_score is None or (
+                        score.overall,
+                        score.product_similarity,
+                    ) > (best_score.overall, best_score.product_similarity):
+                        best_result = final_result
+                        best_score = score
+                    if attempt == 0 and max_attempts == 2 and score.decision == "replace":
+                        job.retry_count += 1
+                        continue
+                    break
 
-                job.stage = "quality"
-                job.stage_label = f"正在质检第 {item_number}/{count} 张结果"
-                output_texts: list[str] = []
-                if job.ocr_status == "ready":
-                    _output_ocr_status, output_texts = await asyncio.to_thread(
-                        _detect_texts_safely, final_result
-                    )
-                score = await asyncio.to_thread(
-                    score_generated_image,
-                    image_bytes,
-                    final_result,
-                    source_texts=job.recognized_texts,
-                    output_texts=output_texts,
-                )
-                job.quality_scores.append(score)
+                if best_result is None or best_score is None:
+                    raise RuntimeError("生成结果未通过本地完整性检查")
+                output_path = job.source_path.parent / f"result-{item_number:02d}.png"
+                await asyncio.to_thread(_save_output_png, best_result, output_path)
+                job.output_paths.append(output_path)
+                job.quality_scores.append(best_score)
                 job.progress = item_end
+                _persist_job(job)
 
             job.progress = 96
             job.stage = "quality"
-            job.stage_label = "正在汇总相似度与发布建议"
+            job.stage_label = "正在按质量分数优选并排序"
+            ranked = sorted(
+                zip(job.output_paths, job.quality_scores, strict=True),
+                key=lambda item: (
+                    item[1].overall,
+                    item[1].product_similarity,
+                    item[1].visual_change,
+                ),
+                reverse=True,
+            )
+            job.output_paths = [item[0] for item in ranked]
+            job.quality_scores = [item[1] for item in ranked]
             await asyncio.sleep(0)
             job.progress = 100
             job.stage = "completed"
@@ -926,6 +1121,7 @@ async def _run_job(
         job.stage_label = "生成失败"
         job.error_message = _friendly_error(exc)
     finally:
+        _persist_job(job)
         # Drop the only long-lived reference held by this coroutine as soon as
         # the upstream request finishes.  The value was never persisted.
         api_key = ""
@@ -952,6 +1148,7 @@ async def create_mvp_generation(
     resolution: Annotated[str, Form()] = "2K",
     quality: Annotated[str, Form()] = "medium",
     count: Annotated[int, Form(ge=1, le=10)] = 1,
+    auto_retry: Annotated[bool, Form()] = False,
     ocr_texts_json: Annotated[str | None, Form(max_length=12_000)] = None,
 ) -> MvpJobOut:
     clean_key = _normalise_api_key(api_key)
@@ -998,8 +1195,10 @@ async def create_mvp_generation(
         fidelity=clean_fidelity,
         created_at=datetime.now(UTC).isoformat(),
         count=clean_count,
+        auto_retry=auto_retry,
     )
     _JOBS[job_id] = job
+    _persist_job(job)
     task = asyncio.create_task(
         _run_job(
             job,
@@ -1016,9 +1215,20 @@ async def create_mvp_generation(
     return _job_out(job)
 
 
+@router.get("/jobs", response_model=list[MvpJobOut])
+def list_mvp_jobs(limit: int = 20) -> list[MvpJobOut]:
+    clean_limit = max(1, min(100, limit))
+    jobs_root = imagegen_output_dir() / "mvp"
+    if jobs_root.is_dir():
+        for metadata_path in jobs_root.glob("mvp_*/job.json"):
+            _load_job(metadata_path.parent.name)
+    jobs = sorted(_JOBS.values(), key=lambda job: job.created_at, reverse=True)
+    return [_job_out(job) for job in jobs[:clean_limit]]
+
+
 @router.get("/jobs/{job_id}", response_model=MvpJobOut)
 def get_mvp_job(job_id: str) -> MvpJobOut:
-    job = _JOBS.get(job_id)
+    job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="生成任务不存在或服务已重启")
     return _job_out(job)
@@ -1026,7 +1236,7 @@ def get_mvp_job(job_id: str) -> MvpJobOut:
 
 @router.get("/jobs/{job_id}/source")
 def get_mvp_source(job_id: str) -> FileResponse:
-    job = _JOBS.get(job_id)
+    job = _get_job(job_id)
     if job is None or not job.source_path.is_file():
         raise HTTPException(status_code=404, detail="原图不存在")
     return FileResponse(
@@ -1038,7 +1248,7 @@ def get_mvp_source(job_id: str) -> FileResponse:
 
 @router.get("/jobs/{job_id}/mask")
 def get_mvp_mask(job_id: str) -> FileResponse:
-    job = _JOBS.get(job_id)
+    job = _get_job(job_id)
     if job is None or job.mask_path is None or not job.mask_path.is_file():
         raise HTTPException(status_code=404, detail="商品锁定蒙版不存在")
     return FileResponse(
@@ -1050,7 +1260,7 @@ def get_mvp_mask(job_id: str) -> FileResponse:
 
 @router.get("/jobs/{job_id}/output")
 def get_mvp_output(job_id: str) -> FileResponse:
-    job = _JOBS.get(job_id)
+    job = _get_job(job_id)
     if job is None or not job.output_paths or not job.output_paths[0].is_file():
         raise HTTPException(status_code=404, detail="结果图尚未生成")
     return FileResponse(
@@ -1062,7 +1272,7 @@ def get_mvp_output(job_id: str) -> FileResponse:
 
 @router.get("/jobs/{job_id}/outputs/{index}")
 def get_mvp_output_by_index(job_id: str, index: int) -> FileResponse:
-    job = _JOBS.get(job_id)
+    job = _get_job(job_id)
     if job is None or index < 1 or index > len(job.output_paths):
         raise HTTPException(status_code=404, detail="结果图不存在")
     output_path = job.output_paths[index - 1]
@@ -1071,5 +1281,33 @@ def get_mvp_output_by_index(job_id: str, index: int) -> FileResponse:
     return FileResponse(
         output_path,
         media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/jobs/{job_id}/archive")
+def download_mvp_archive(job_id: str) -> FileResponse:
+    job = _get_job(job_id)
+    if job is None or not job.output_paths:
+        raise HTTPException(status_code=404, detail="当前任务还没有可打包的结果")
+    archive_path = job.source_path.parent / f"{job.job_id}-results.zip"
+    with zipfile.ZipFile(
+        archive_path, mode="w", compression=zipfile.ZIP_DEFLATED
+    ) as archive:
+        for rank, output_path in enumerate(job.output_paths, start=1):
+            if output_path.is_file():
+                archive.write(output_path, arcname=f"rank-{rank:02d}.png")
+        if job.source_path.is_file():
+            archive.write(
+                job.source_path,
+                arcname=f"source{job.source_path.suffix.lower()}",
+            )
+        metadata_path = job.source_path.parent / "job.json"
+        if metadata_path.is_file():
+            archive.write(metadata_path, arcname="job.json")
+    return FileResponse(
+        archive_path,
+        media_type="application/zip",
+        filename=f"{job.job_id}-results.zip",
         headers={"Cache-Control": "no-store"},
     )

@@ -199,6 +199,75 @@ class MvpRouteTest(unittest.TestCase):
             self.assertEqual(output.status_code, 200)
             self.assertTrue(output.content.startswith(b"\x89PNG"))
 
+    def test_low_score_auto_retry_keeps_the_better_result(self) -> None:
+        replace_score = mvp_route.ImageQualityResult(
+            overall=42,
+            product_similarity=45,
+            color_consistency=50,
+            visual_change=20,
+            text_accuracy=None,
+            decision="replace",
+            notes=("需要替换",),
+        )
+        pass_score = mvp_route.ImageQualityResult(
+            overall=91,
+            product_similarity=94,
+            color_consistency=88,
+            visual_change=24,
+            text_accuracy=None,
+            decision="pass",
+            notes=("通过",),
+        )
+        with (
+            patch.object(
+                mvp_route,
+                "_generate_linkai_sync",
+                side_effect=[_png_bytes((20, 20, 20)), _png_bytes((220, 220, 220))],
+            ) as run,
+            patch.object(
+                mvp_route,
+                "score_generated_image",
+                side_effect=[replace_score, pass_score],
+            ),
+        ):
+            response = self.client.post(
+                "/api/mvp/generate",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+                data={"api_key": "sk-valid-enough-key", "auto_retry": "true"},
+            )
+            terminal = self._wait_for_terminal(response.json()["job_id"])
+
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(terminal["auto_retry"])
+        self.assertEqual(terminal["retry_count"], 1)
+        self.assertEqual(terminal["quality_scores"][0]["overall"], 91)
+
+    def test_completed_job_survives_memory_reset_and_downloads_archive(self) -> None:
+        key = "sk-history-test-secret"
+        with patch.object(mvp_route, "_generate_linkai_sync", return_value=_png_bytes()):
+            response = self.client.post(
+                "/api/mvp/generate",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+                data={"api_key": key},
+            )
+            job_id = response.json()["job_id"]
+            terminal = self._wait_for_terminal(job_id)
+
+        self.assertEqual(terminal["status"], "succeeded")
+        mvp_route._JOBS.clear()
+        restored = self.client.get(f"/api/mvp/jobs/{job_id}")
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json()["job_id"], job_id)
+        self.assertNotIn(key, restored.text)
+
+        history = self.client.get("/api/mvp/jobs?limit=10")
+        self.assertEqual(history.status_code, 200)
+        self.assertEqual(history.json()[0]["job_id"], job_id)
+        archive = self.client.get(f"/api/mvp/jobs/{job_id}/archive")
+        self.assertEqual(archive.status_code, 200)
+        self.assertEqual(archive.headers["content-type"], "application/zip")
+        self.assertTrue(archive.content.startswith(b"PK"))
+
     def test_rejects_generation_count_above_ten(self) -> None:
         response = self.client.post(
             "/api/mvp/generate",

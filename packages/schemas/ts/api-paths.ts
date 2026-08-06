@@ -654,6 +654,159 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mvp/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Analyze Mvp Image */
+        post: operations["analyze_mvp_image_api_mvp_analyze_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/generate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Mvp Generation */
+        post: operations["create_mvp_generation_api_mvp_generate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Mvp Jobs */
+        get: operations["list_mvp_jobs_api_mvp_jobs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mvp Job */
+        get: operations["get_mvp_job_api_mvp_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download Mvp Archive */
+        get: operations["download_mvp_archive_api_mvp_jobs__job_id__archive_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}/mask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mvp Mask */
+        get: operations["get_mvp_mask_api_mvp_jobs__job_id__mask_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}/output": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mvp Output */
+        get: operations["get_mvp_output_api_mvp_jobs__job_id__output_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}/outputs/{index}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mvp Output By Index */
+        get: operations["get_mvp_output_by_index_api_mvp_jobs__job_id__outputs__index__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mvp/jobs/{job_id}/source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Mvp Source */
+        get: operations["get_mvp_source_api_mvp_jobs__job_id__source_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/onboarding/needed": {
         parameters: {
             query?: never;
@@ -1185,6 +1338,69 @@ export interface components {
             source_output_id?: string | null;
             /** Template Ref */
             template_ref?: string | null;
+        };
+        /** Body_analyze_mvp_image_api_mvp_analyze_post */
+        Body_analyze_mvp_image_api_mvp_analyze_post: {
+            /**
+             * Image
+             * @description 待识别商品主图
+             */
+            image: string;
+        };
+        /** Body_create_mvp_generation_api_mvp_generate_post */
+        Body_create_mvp_generation_api_mvp_generate_post: {
+            /**
+             * Angle
+             * @default original
+             */
+            angle: string;
+            /**
+             * Api Key
+             * @description LingkeAI API Key
+             */
+            api_key: string;
+            /**
+             * Auto Retry
+             * @default false
+             */
+            auto_retry: boolean;
+            /**
+             * Count
+             * @default 1
+             */
+            count: number;
+            /**
+             * Fidelity
+             * @default strict
+             */
+            fidelity: string;
+            /**
+             * Image
+             * @description 商品主图
+             */
+            image: string;
+            /** Ocr Texts Json */
+            ocr_texts_json?: string | null;
+            /**
+             * Prompt
+             * @default
+             */
+            prompt: string;
+            /**
+             * Quality
+             * @default medium
+             */
+            quality: string;
+            /**
+             * Resolution
+             * @default 2K
+             */
+            resolution: string;
+            /**
+             * Style
+             * @default clean-studio
+             */
+            style: string;
         };
         /** ComplianceOut */
         ComplianceOut: {
@@ -1781,6 +1997,101 @@ export interface components {
             } | null;
             /** Spec Markdown */
             spec_markdown?: string | null;
+        };
+        /** MvpJobOut */
+        MvpJobOut: {
+            /** Angle */
+            angle: string;
+            /** Archive Url */
+            archive_url: string | null;
+            /** Auto Retry */
+            auto_retry: boolean;
+            /** Count */
+            count: number;
+            /** Created At */
+            created_at: string;
+            /** Effective Prompt */
+            effective_prompt: string;
+            /** Error Message */
+            error_message: string | null;
+            /** Fidelity */
+            fidelity: string;
+            /** Identity Lock */
+            identity_lock: boolean;
+            /** Identity Lock Coverage */
+            identity_lock_coverage: number | null;
+            /**
+             * Identity Lock Mode
+             * @enum {string}
+             */
+            identity_lock_mode: "prompt" | "pixel";
+            /** Job Id */
+            job_id: string;
+            /** Mask Url */
+            mask_url: string | null;
+            ocr: components["schemas"]["MvpOcrOut"];
+            /** Output Url */
+            output_url: string | null;
+            /** Output Urls */
+            output_urls: string[];
+            /** Progress */
+            progress: number;
+            /** Quality Scores */
+            quality_scores: components["schemas"]["MvpQualityOut"][];
+            /** Retry Count */
+            retry_count: number;
+            /** Source Url */
+            source_url: string;
+            /** Stage */
+            stage: string;
+            /** Stage Label */
+            stage_label: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "succeeded" | "failed";
+            /** Style */
+            style: string;
+            /** Text Rendered */
+            text_rendered: boolean;
+        };
+        /** MvpOcrOut */
+        MvpOcrOut: {
+            /**
+             * Confirmed
+             * @default false
+             */
+            confirmed: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "ready" | "empty" | "unavailable";
+            /** Texts */
+            texts: string[];
+        };
+        /** MvpQualityOut */
+        MvpQualityOut: {
+            /** Color Consistency */
+            color_consistency: number;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "pass" | "review" | "replace";
+            /** Index */
+            index: number;
+            /** Notes */
+            notes: string[];
+            /** Overall */
+            overall: number;
+            /** Product Similarity */
+            product_similarity: number;
+            /** Text Accuracy */
+            text_accuracy: number | null;
+            /** Visual Change */
+            visual_change: number;
         };
         /** OcrResponse */
         OcrResponse: {
@@ -3608,6 +3919,290 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WeeklyMetricsResponse"];
+                };
+            };
+        };
+    };
+    analyze_mvp_image_api_mvp_analyze_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_analyze_mvp_image_api_mvp_analyze_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MvpOcrOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_mvp_generation_api_mvp_generate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_create_mvp_generation_api_mvp_generate_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MvpJobOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_mvp_jobs_api_mvp_jobs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MvpJobOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mvp_job_api_mvp_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MvpJobOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_mvp_archive_api_mvp_jobs__job_id__archive_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mvp_mask_api_mvp_jobs__job_id__mask_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mvp_output_api_mvp_jobs__job_id__output_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mvp_output_by_index_api_mvp_jobs__job_id__outputs__index__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+                index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_mvp_source_api_mvp_jobs__job_id__source_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

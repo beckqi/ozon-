@@ -19,6 +19,7 @@ export interface MvpGenerateInput {
   resolution?: '1K' | '2K' | '4K';
   quality?: 'low' | 'medium' | 'high';
   count: number;
+  autoRetry?: boolean;
   ocrTexts?: string[];
 }
 
@@ -55,6 +56,10 @@ export interface MvpJobSnapshot {
   identity_lock_coverage: number | null;
   mask_url: string | null;
   text_rendered: boolean;
+  auto_retry: boolean;
+  retry_count: number;
+  archive_url: string | null;
+  created_at: string;
   error: string | null;
 }
 
@@ -235,6 +240,7 @@ export async function createMvpJob(
   form.append('resolution', input.resolution ?? '2K');
   form.append('quality', input.quality ?? 'medium');
   form.append('count', String(Math.max(1, Math.min(10, Math.round(input.count)))));
+  form.append('auto_retry', input.autoRetry ? 'true' : 'false');
   if (input.ocrTexts !== undefined) {
     form.append('ocr_texts_json', JSON.stringify(input.ocrTexts));
   }
@@ -271,14 +277,19 @@ export async function fetchMvpJob(jobId: string, signal?: AbortSignal): Promise<
     cache: 'no-store',
     signal,
   });
-  const body = asRecord(await readJsonOrThrow(response, '读取试洗进度失败'));
+  const body = await readJsonOrThrow(response, '读取试洗进度失败');
+  return normalizeMvpJob(body, jobId);
+}
+
+function normalizeMvpJob(value: unknown, fallbackId = ''): MvpJobSnapshot {
+  const body = asRecord(value);
   const status = normalizeStatus(body.status);
   const stage = normalizeStage(body.stage, status);
   const outputUrls = resolveImageUrls(body.output_urls);
   const outputUrl = resolveImageUrl(body.output_url) ?? outputUrls[0] ?? null;
 
   return {
-    job_id: asString(body.job_id) ?? jobId,
+    job_id: asString(body.job_id) ?? fallbackId,
     status,
     progress: normalizeProgress(body.progress, stage, status),
     stage,
@@ -300,8 +311,26 @@ export async function fetchMvpJob(jobId: string, signal?: AbortSignal): Promise<
         : null,
     mask_url: resolveImageUrl(body.mask_url),
     text_rendered: body.text_rendered === true,
+    auto_retry: body.auto_retry === true,
+    retry_count:
+      typeof body.retry_count === 'number' && Number.isFinite(body.retry_count)
+        ? Math.max(0, Math.round(body.retry_count))
+        : 0,
+    archive_url: resolveImageUrl(body.archive_url),
+    created_at: asString(body.created_at) ?? '',
     error: asString(body.error) ?? asString(body.error_message),
   };
+}
+
+export async function fetchMvpJobs(limit = 12, signal?: AbortSignal): Promise<MvpJobSnapshot[]> {
+  const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+  const response = await fetch(`${baseUrl}/api/mvp/jobs?limit=${safeLimit}`, {
+    cache: 'no-store',
+    signal,
+  });
+  const body = await readJsonOrThrow(response, '读取历史任务失败');
+  if (!Array.isArray(body)) return [];
+  return body.map((item) => normalizeMvpJob(item));
 }
 
 export function isMvpJobTerminal(status: MvpJobStatus): boolean {
