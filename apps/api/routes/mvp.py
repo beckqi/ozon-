@@ -23,7 +23,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from apps.api.lib.generation_jobs import imagegen_output_dir
 from services.editor.foreground import (
@@ -33,7 +33,12 @@ from services.editor.foreground import (
     extract_foreground_mask,
 )
 from services.editor.image_quality import ImageQualityResult, score_generated_image
-from services.editor.text_layout import render_confirmed_texts
+from services.editor.text_layout import (
+    TextLayoutOptions,
+    TextPosition,
+    TextTemplate,
+    render_confirmed_texts,
+)
 from services.providers._http import make_session
 from services.providers.image_generation import UniversalImageGenerationAdapter
 
@@ -47,6 +52,7 @@ _MAX_RUNNING_JOBS = 2
 
 MvpJobStatus = Literal["queued", "running", "succeeded", "failed"]
 MvpOcrStatus = Literal["pending", "ready", "empty", "unavailable"]
+MvpTextMode = Literal["template", "ai"]
 
 
 @dataclass(slots=True)
@@ -65,6 +71,7 @@ class _MvpJob:
     created_at: str
     count: int
     output_paths: list[Path] = field(default_factory=list)
+    clean_output_paths: list[Path] = field(default_factory=list)
     recognized_texts: list[str] = field(default_factory=list)
     ocr_status: MvpOcrStatus = "pending"
     ocr_confirmed: bool = False
@@ -74,6 +81,14 @@ class _MvpJob:
     text_rendered: bool = False
     auto_retry: bool = False
     retry_count: int = 0
+    text_mode: MvpTextMode = "template"
+    text_template: TextTemplate = "auto"
+    text_position: TextPosition = "auto"
+    text_scale: int = 100
+    text_accent_color: str = "#e5483f"
+    text_panel_opacity: int = 82
+    ai_text_retry: bool = True
+    text_retry_count: int = 0
     quality_scores: list[ImageQualityResult] = field(default_factory=list)
     error_message: str | None = None
 
@@ -113,6 +128,15 @@ class MvpJobOut(BaseModel):
     text_rendered: bool
     auto_retry: bool
     retry_count: int
+    text_mode: MvpTextMode
+    text_template: TextTemplate
+    text_position: TextPosition
+    text_scale: int
+    text_accent_color: str
+    text_panel_opacity: int
+    ai_text_retry: bool
+    text_retry_count: int
+    can_rerender_text: bool
     archive_url: str | None
     error_message: str | None
     effective_prompt: str
@@ -121,6 +145,15 @@ class MvpJobOut(BaseModel):
     fidelity: str
     count: int
     created_at: str
+
+
+class MvpRerenderTextIn(BaseModel):
+    texts: list[str] = Field(max_length=30)
+    template: TextTemplate = "auto"
+    position: TextPosition = "auto"
+    scale: int = Field(default=100, ge=70, le=140)
+    accent_color: str = Field(default="#e5483f", pattern=r"^#[0-9a-fA-F]{6}$")
+    panel_opacity: int = Field(default=82, ge=0, le=100)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +249,19 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
         text_rendered=job.text_rendered,
         auto_retry=job.auto_retry,
         retry_count=job.retry_count,
+        text_mode=job.text_mode,
+        text_template=job.text_template,
+        text_position=job.text_position,
+        text_scale=job.text_scale,
+        text_accent_color=job.text_accent_color,
+        text_panel_opacity=job.text_panel_opacity,
+        ai_text_retry=job.ai_text_retry,
+        text_retry_count=job.text_retry_count,
+        can_rerender_text=(
+            job.text_mode == "template"
+            and bool(job.clean_output_paths)
+            and bool(job.recognized_texts)
+        ),
         archive_url=(
             f"/api/mvp/jobs/{job.job_id}/archive"
             if job.status == "succeeded" and job.output_paths
@@ -262,6 +308,7 @@ def _persist_job(job: _MvpJob) -> None:
         "created_at": job.created_at,
         "count": job.count,
         "output_files": [path.name for path in job.output_paths],
+        "clean_output_files": [path.name for path in job.clean_output_paths],
         "recognized_texts": job.recognized_texts,
         "ocr_status": job.ocr_status,
         "ocr_confirmed": job.ocr_confirmed,
@@ -271,6 +318,14 @@ def _persist_job(job: _MvpJob) -> None:
         "text_rendered": job.text_rendered,
         "auto_retry": job.auto_retry,
         "retry_count": job.retry_count,
+        "text_mode": job.text_mode,
+        "text_template": job.text_template,
+        "text_position": job.text_position,
+        "text_scale": job.text_scale,
+        "text_accent_color": job.text_accent_color,
+        "text_panel_opacity": job.text_panel_opacity,
+        "ai_text_retry": job.ai_text_retry,
+        "text_retry_count": job.text_retry_count,
         "quality_scores": [_quality_payload(score) for score in job.quality_scores],
         "error_message": job.error_message,
     }
@@ -322,6 +377,7 @@ def _load_job(job_id: str) -> _MvpJob | None:
 
     source_file = Path(str(payload.get("source_file", "source.png"))).name
     output_files = payload.get("output_files", [])
+    clean_output_files = payload.get("clean_output_files", [])
     quality_values = payload.get("quality_scores", [])
     quality_scores = [
         score
@@ -356,6 +412,11 @@ def _load_job(job_id: str) -> _MvpJob | None:
             for name in output_files
             if isinstance(output_files, list)
         ],
+        clean_output_paths=[
+            job_dir / Path(str(name)).name
+            for name in clean_output_files
+            if isinstance(clean_output_files, list)
+        ],
         recognized_texts=[
             str(text)
             for text in payload.get("recognized_texts", [])
@@ -369,6 +430,14 @@ def _load_job(job_id: str) -> _MvpJob | None:
         text_rendered=bool(payload.get("text_rendered", False)),
         auto_retry=bool(payload.get("auto_retry", False)),
         retry_count=int(payload.get("retry_count", 0)),
+        text_mode=str(payload.get("text_mode", "template")),  # type: ignore[arg-type]
+        text_template=str(payload.get("text_template", "auto")),  # type: ignore[arg-type]
+        text_position=str(payload.get("text_position", "auto")),  # type: ignore[arg-type]
+        text_scale=int(payload.get("text_scale", 100)),
+        text_accent_color=str(payload.get("text_accent_color", "#e5483f")),
+        text_panel_opacity=int(payload.get("text_panel_opacity", 82)),
+        ai_text_retry=bool(payload.get("ai_text_retry", True)),
+        text_retry_count=int(payload.get("text_retry_count", 0)),
         quality_scores=quality_scores,
         error_message=str(error_message) if error_message else None,
     )
@@ -451,11 +520,25 @@ def _detect_texts_safely(image_bytes: bytes) -> tuple[MvpOcrStatus, list[str]]:
     return ("ready" if texts else "empty"), texts
 
 
-def _append_ocr_guard(prompt: str, texts: list[str], *, confirmed: bool = False) -> str:
+def _append_ocr_guard(
+    prompt: str,
+    texts: list[str],
+    *,
+    confirmed: bool = False,
+    text_mode: MvpTextMode = "template",
+) -> str:
     if not texts:
         return prompt
     protected = "；".join(texts)
     if confirmed:
+        if text_mode == "ai":
+            quoted = "、".join(f"“{text}”" for text in texts)
+            return (
+                f"{prompt}\n用户确认的最终上图文案依次为：{quoted}\n"
+                "请由你完成与画面融合的高级电商文案排版。只能绘制上述文字，逐字逐符号完全一致；"
+                "不得添加任何其他汉字、字母、数字、水印或近似乱码。标题层级清楚、留白克制、"
+                "字体与背景风格协调，文字不得遮挡商品主体。生成后将通过 OCR 自动核对。"
+            )
         return (
             f"{prompt}\n用户确认的最终上图文案：{protected}\n"
             "生成底图时不要绘制任何可见文字、字母、数字或乱码，并为后处理文字排版预留干净区域；"
@@ -492,6 +575,38 @@ def _parse_confirmed_texts(value: str | None) -> list[str] | None:
     if len(texts) > 30 or sum(len(text) for text in texts) > 4_000:
         raise HTTPException(status_code=422, detail="确认文案数量或总长度超出限制")
     return texts
+
+
+def _layout_options(job: _MvpJob) -> TextLayoutOptions:
+    template = job.text_template
+    if template == "auto":
+        template = "bestseller" if job.style == "promotion" else "minimal"
+    return TextLayoutOptions(
+        template=template,
+        position=job.text_position,
+        scale=job.text_scale,
+        accent_color=job.text_accent_color,
+        panel_opacity=job.text_panel_opacity,
+    )
+
+
+def _quality_rank(
+    score: ImageQualityResult, *, text_mode: MvpTextMode
+) -> tuple[int, int, int, int]:
+    text_priority = score.text_accuracy if score.text_accuracy is not None else -1
+    if text_mode == "ai":
+        return (
+            text_priority,
+            score.overall,
+            score.product_similarity,
+            score.visual_change,
+        )
+    return (
+        score.overall,
+        score.product_similarity,
+        text_priority,
+        score.visual_change,
+    )
 
 
 def _build_prompt(
@@ -1020,7 +1135,10 @@ async def _run_job(
             job.ocr_status = ocr_status
             job.recognized_texts = recognized_texts
             job.prompt = _append_ocr_guard(
-                job.prompt, recognized_texts, confirmed=job.ocr_confirmed
+                job.prompt,
+                recognized_texts,
+                confirmed=job.ocr_confirmed,
+                text_mode=job.text_mode,
             )
 
             job.progress = 24
@@ -1056,22 +1174,35 @@ async def _run_job(
                 item_start = 32 + int(56 * index / count)
                 item_end = 32 + int(56 * item_number / count)
                 best_result: bytes | None = None
+                best_clean_result: bytes | None = None
                 best_score: ImageQualityResult | None = None
-                max_attempts = 2 if job.auto_retry else 1
+                text_retry_enabled = (
+                    job.text_mode == "ai"
+                    and job.ai_text_retry
+                    and bool(job.recognized_texts)
+                )
+                max_attempts = 2 if job.auto_retry or text_retry_enabled else 1
                 for attempt in range(max_attempts):
                     job.progress = item_start
                     job.stage = "generating"
-                    retry_label = "（低分重试）" if attempt else ""
+                    retry_label = "（文案/质量重试）" if attempt else ""
                     job.stage_label = (
                         f"GPT Image 2 正在生成第 {item_number}/{count} 张{retry_label}"
                     )
+                    generation_prompt = job.prompt
+                    if attempt and job.text_mode == "ai":
+                        exact_copy = "；".join(job.recognized_texts)
+                        generation_prompt += (
+                            f"\n上一次 OCR 未完全匹配。本次必须清晰、准确地逐字绘制：{exact_copy}。"
+                            "宁可减少装饰，也不能出现错字、多字、漏字或乱码。"
+                        )
                     generation = asyncio.create_task(
                         asyncio.to_thread(
                             _generate_linkai_sync,
                             api_key=api_key,
                             image_bytes=image_bytes,
                             image_mime=job.source_mime,
-                            prompt=job.prompt,
+                            prompt=generation_prompt,
                             pixel_size=preflight.pixel_size,
                             quality=quality,
                             generation_mode=preflight.generation_mode,
@@ -1092,15 +1223,20 @@ async def _run_job(
                     job.stage_label = (
                         f"正在合成并质检第 {item_number}/{count} 张结果"
                     )
-                    final_result = result
+                    clean_result = result
                     if foreground_mask is not None:
-                        final_result = await asyncio.to_thread(
+                        clean_result = await asyncio.to_thread(
                             composite_locked_product,
                             image_bytes,
                             result,
                             foreground_mask.png_bytes,
                         )
-                    if job.ocr_confirmed and job.recognized_texts:
+                    final_result = clean_result
+                    if (
+                        job.text_mode == "template"
+                        and job.ocr_confirmed
+                        and job.recognized_texts
+                    ):
                         final_result = await asyncio.to_thread(
                             render_confirmed_texts,
                             final_result,
@@ -1108,6 +1244,7 @@ async def _run_job(
                             mask_png_bytes=(
                                 foreground_mask.png_bytes if foreground_mask else None
                             ),
+                            options=_layout_options(job),
                         )
                         job.text_rendered = True
 
@@ -1124,21 +1261,39 @@ async def _run_job(
                         source_texts=job.recognized_texts,
                         output_texts=output_texts,
                     )
-                    if best_score is None or (
-                        score.overall,
-                        score.product_similarity,
-                    ) > (best_score.overall, best_score.product_similarity):
+                    if best_score is None or _quality_rank(
+                        score, text_mode=job.text_mode
+                    ) > _quality_rank(best_score, text_mode=job.text_mode):
                         best_result = final_result
+                        best_clean_result = clean_result
                         best_score = score
-                    if attempt == 0 and max_attempts == 2 and score.decision == "replace":
+                    needs_text_retry = (
+                        text_retry_enabled
+                        and (score.text_accuracy is None or score.text_accuracy < 100)
+                    )
+                    needs_quality_retry = job.auto_retry and score.decision == "replace"
+                    if attempt == 0 and (needs_text_retry or needs_quality_retry):
                         job.retry_count += 1
+                        if needs_text_retry:
+                            job.text_retry_count += 1
                         continue
                     break
 
-                if best_result is None or best_score is None:
+                if (
+                    best_result is None
+                    or best_clean_result is None
+                    or best_score is None
+                ):
                     raise RuntimeError("生成结果未通过本地完整性检查")
+                clean_output_path = (
+                    job.source_path.parent / f"clean-result-{item_number:02d}.png"
+                )
                 output_path = job.source_path.parent / f"result-{item_number:02d}.png"
+                await asyncio.to_thread(
+                    _save_output_png, best_clean_result, clean_output_path
+                )
                 await asyncio.to_thread(_save_output_png, best_result, output_path)
+                job.clean_output_paths.append(clean_output_path)
                 job.output_paths.append(output_path)
                 job.quality_scores.append(best_score)
                 job.progress = item_end
@@ -1148,16 +1303,20 @@ async def _run_job(
             job.stage = "quality"
             job.stage_label = "正在按质量分数优选并排序"
             ranked = sorted(
-                zip(job.output_paths, job.quality_scores, strict=True),
+                zip(
+                    job.output_paths,
+                    job.clean_output_paths,
+                    job.quality_scores,
+                    strict=True,
+                ),
                 key=lambda item: (
-                    item[1].overall,
-                    item[1].product_similarity,
-                    item[1].visual_change,
+                    _quality_rank(item[2], text_mode=job.text_mode)
                 ),
                 reverse=True,
             )
             job.output_paths = [item[0] for item in ranked]
-            job.quality_scores = [item[1] for item in ranked]
+            job.clean_output_paths = [item[1] for item in ranked]
+            job.quality_scores = [item[2] for item in ranked]
             await asyncio.sleep(0)
             job.progress = 100
             job.stage = "completed"
@@ -1197,6 +1356,13 @@ async def create_mvp_generation(
     quality: Annotated[str, Form()] = "medium",
     count: Annotated[int, Form(ge=1, le=10)] = 1,
     auto_retry: Annotated[bool, Form()] = False,
+    text_mode: Annotated[str, Form()] = "template",
+    text_template: Annotated[str, Form()] = "auto",
+    text_position: Annotated[str, Form()] = "auto",
+    text_scale: Annotated[int, Form(ge=70, le=140)] = 100,
+    text_accent_color: Annotated[str, Form(max_length=7)] = "#e5483f",
+    text_panel_opacity: Annotated[int, Form(ge=0, le=100)] = 82,
+    ai_text_retry: Annotated[bool, Form()] = True,
     ocr_texts_json: Annotated[str | None, Form(max_length=12_000)] = None,
 ) -> MvpJobOut:
     clean_key = _normalise_api_key(api_key)
@@ -1214,6 +1380,18 @@ async def create_mvp_generation(
     clean_count = int(count)
     if not 1 <= clean_count <= 10:
         raise HTTPException(status_code=422, detail="count 必须在 1 到 10 之间")
+    clean_text_mode = text_mode.strip()
+    if clean_text_mode not in {"template", "ai"}:
+        raise HTTPException(status_code=422, detail="不支持的文案排版模式")
+    clean_text_template = text_template.strip()
+    if clean_text_template not in {"auto", "bestseller", "minimal", "original"}:
+        raise HTTPException(status_code=422, detail="不支持的文案模板")
+    clean_text_position = text_position.strip()
+    if clean_text_position not in {"auto", "top-left", "top-center", "bottom-left"}:
+        raise HTTPException(status_code=422, detail="不支持的文案位置")
+    clean_accent_color = text_accent_color.strip().lower()
+    if re.fullmatch(r"#[0-9a-f]{6}", clean_accent_color) is None:
+        raise HTTPException(status_code=422, detail="主题色必须是 #RRGGBB 格式")
     confirmed_texts = _parse_confirmed_texts(ocr_texts_json)
 
     image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
@@ -1244,6 +1422,13 @@ async def create_mvp_generation(
         created_at=datetime.now(UTC).isoformat(),
         count=clean_count,
         auto_retry=auto_retry,
+        text_mode=clean_text_mode,  # type: ignore[arg-type]
+        text_template=clean_text_template,  # type: ignore[arg-type]
+        text_position=clean_text_position,  # type: ignore[arg-type]
+        text_scale=text_scale,
+        text_accent_color=clean_accent_color,
+        text_panel_opacity=text_panel_opacity,
+        ai_text_retry=ai_text_retry,
     )
     _JOBS[job_id] = job
     _persist_job(job)
@@ -1280,6 +1465,84 @@ def get_mvp_job(job_id: str) -> MvpJobOut:
     job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="生成任务不存在或服务已重启")
+    return _job_out(job)
+
+
+@router.post("/jobs/{job_id}/rerender-text", response_model=MvpJobOut)
+async def rerender_mvp_text(
+    job_id: str, payload: MvpRerenderTextIn
+) -> MvpJobOut:
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="生成任务不存在")
+    if job.status != "succeeded":
+        raise HTTPException(status_code=409, detail="任务完成后才能重新排版")
+    if not job.clean_output_paths or len(job.clean_output_paths) != len(job.output_paths):
+        raise HTTPException(status_code=409, detail="此历史任务没有可重排的无字底图")
+    texts = _parse_confirmed_texts(
+        json.dumps(payload.texts, ensure_ascii=False)
+    ) or []
+    if not texts:
+        raise HTTPException(status_code=422, detail="至少保留一条上图文案")
+
+    job.text_mode = "template"
+    job.text_template = payload.template
+    job.text_position = payload.position
+    job.text_scale = payload.scale
+    job.text_accent_color = payload.accent_color.lower()
+    job.text_panel_opacity = payload.panel_opacity
+    job.recognized_texts = texts
+    job.ocr_status = "ready"
+    job.ocr_confirmed = True
+    job.text_rendered = True
+    mask_bytes = (
+        job.mask_path.read_bytes()
+        if job.mask_path is not None and job.mask_path.is_file()
+        else None
+    )
+    source_bytes = job.source_path.read_bytes()
+    quality_scores: list[ImageQualityResult] = []
+    for clean_path, output_path in zip(
+        job.clean_output_paths, job.output_paths, strict=True
+    ):
+        if not clean_path.is_file():
+            raise HTTPException(status_code=409, detail="无字底图已丢失，无法免费重排")
+        clean_bytes = clean_path.read_bytes()
+        rendered = await asyncio.to_thread(
+            render_confirmed_texts,
+            clean_bytes,
+            texts,
+            mask_png_bytes=mask_bytes,
+            options=_layout_options(job),
+        )
+        await asyncio.to_thread(_save_output_png, rendered, output_path)
+        _ocr_status, output_texts = await asyncio.to_thread(
+            _detect_texts_safely, rendered
+        )
+        quality_scores.append(
+            await asyncio.to_thread(
+                score_generated_image,
+                source_bytes,
+                rendered,
+                source_texts=texts,
+                output_texts=output_texts,
+            )
+        )
+    job.quality_scores = quality_scores
+    ranked = sorted(
+        zip(
+            job.output_paths,
+            job.clean_output_paths,
+            job.quality_scores,
+            strict=True,
+        ),
+        key=lambda item: _quality_rank(item[2], text_mode="template"),
+        reverse=True,
+    )
+    job.output_paths = [item[0] for item in ranked]
+    job.clean_output_paths = [item[1] for item in ranked]
+    job.quality_scores = [item[2] for item in ranked]
+    _persist_job(job)
     return _job_out(job)
 
 

@@ -1,4 +1,7 @@
 export type MvpJobStatus = 'queued' | 'pending' | 'running' | 'succeeded' | 'ready' | 'failed';
+export type MvpTextMode = 'template' | 'ai';
+export type MvpTextTemplate = 'auto' | 'bestseller' | 'minimal' | 'original';
+export type MvpTextPosition = 'auto' | 'top-left' | 'top-center' | 'bottom-left';
 
 export type MvpJobStage =
   | 'upload'
@@ -20,6 +23,13 @@ export interface MvpGenerateInput {
   quality?: 'low' | 'medium' | 'high';
   count: number;
   autoRetry?: boolean;
+  textMode: MvpTextMode;
+  textTemplate: MvpTextTemplate;
+  textPosition: MvpTextPosition;
+  textScale: number;
+  textAccentColor: string;
+  textPanelOpacity: number;
+  aiTextRetry: boolean;
   ocrTexts?: string[];
 }
 
@@ -58,6 +68,15 @@ export interface MvpJobSnapshot {
   text_rendered: boolean;
   auto_retry: boolean;
   retry_count: number;
+  text_mode: MvpTextMode;
+  text_template: MvpTextTemplate;
+  text_position: MvpTextPosition;
+  text_scale: number;
+  text_accent_color: string;
+  text_panel_opacity: number;
+  ai_text_retry: boolean;
+  text_retry_count: number;
+  can_rerender_text: boolean;
   archive_url: string | null;
   created_at: string;
   error: string | null;
@@ -241,6 +260,16 @@ export async function createMvpJob(
   form.append('quality', input.quality ?? 'medium');
   form.append('count', String(Math.max(1, Math.min(10, Math.round(input.count)))));
   form.append('auto_retry', input.autoRetry ? 'true' : 'false');
+  form.append('text_mode', input.textMode);
+  form.append('text_template', input.textTemplate);
+  form.append('text_position', input.textPosition);
+  form.append('text_scale', String(Math.max(70, Math.min(140, Math.round(input.textScale)))));
+  form.append('text_accent_color', input.textAccentColor);
+  form.append(
+    'text_panel_opacity',
+    String(Math.max(0, Math.min(100, Math.round(input.textPanelOpacity))))
+  );
+  form.append('ai_text_retry', input.aiTextRetry ? 'true' : 'false');
   if (input.ocrTexts !== undefined) {
     form.append('ocr_texts_json', JSON.stringify(input.ocrTexts));
   }
@@ -316,10 +345,71 @@ function normalizeMvpJob(value: unknown, fallbackId = ''): MvpJobSnapshot {
       typeof body.retry_count === 'number' && Number.isFinite(body.retry_count)
         ? Math.max(0, Math.round(body.retry_count))
         : 0,
+    text_mode: body.text_mode === 'ai' ? 'ai' : 'template',
+    text_template:
+      body.text_template === 'bestseller' ||
+      body.text_template === 'minimal' ||
+      body.text_template === 'original'
+        ? body.text_template
+        : 'auto',
+    text_position:
+      body.text_position === 'top-left' ||
+      body.text_position === 'top-center' ||
+      body.text_position === 'bottom-left'
+        ? body.text_position
+        : 'auto',
+    text_scale:
+      typeof body.text_scale === 'number' && Number.isFinite(body.text_scale)
+        ? Math.max(70, Math.min(140, Math.round(body.text_scale)))
+        : 100,
+    text_accent_color: asString(body.text_accent_color) ?? '#e5483f',
+    text_panel_opacity:
+      typeof body.text_panel_opacity === 'number' && Number.isFinite(body.text_panel_opacity)
+        ? Math.max(0, Math.min(100, Math.round(body.text_panel_opacity)))
+        : 82,
+    ai_text_retry: body.ai_text_retry !== false,
+    text_retry_count:
+      typeof body.text_retry_count === 'number' && Number.isFinite(body.text_retry_count)
+        ? Math.max(0, Math.round(body.text_retry_count))
+        : 0,
+    can_rerender_text: body.can_rerender_text === true,
     archive_url: resolveImageUrl(body.archive_url),
     created_at: asString(body.created_at) ?? '',
     error: asString(body.error) ?? asString(body.error_message),
   };
+}
+
+export interface MvpRerenderTextInput {
+  texts: string[];
+  template: MvpTextTemplate;
+  position: MvpTextPosition;
+  scale: number;
+  accentColor: string;
+  panelOpacity: number;
+}
+
+export async function rerenderMvpText(
+  jobId: string,
+  input: MvpRerenderTextInput,
+  signal?: AbortSignal
+): Promise<MvpJobSnapshot> {
+  const response = await fetch(
+    `${baseUrl}/api/mvp/jobs/${encodeURIComponent(jobId)}/rerender-text`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        texts: input.texts,
+        template: input.template,
+        position: input.position,
+        scale: input.scale,
+        accent_color: input.accentColor,
+        panel_opacity: input.panelOpacity,
+      }),
+      signal,
+    }
+  );
+  return normalizeMvpJob(await readJsonOrThrow(response, '重新排版失败'), jobId);
 }
 
 export async function fetchMvpJobs(limit = 12, signal?: AbortSignal): Promise<MvpJobSnapshot[]> {

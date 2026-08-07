@@ -122,6 +122,10 @@ components:
       type: object
     Body_create_mvp_generation_api_mvp_generate_post:
       properties:
+        ai_text_retry:
+          default: true
+          title: Ai Text Retry
+          type: boolean
         angle:
           default: original
           title: Angle
@@ -171,6 +175,35 @@ components:
         style:
           default: clean-studio
           title: Style
+          type: string
+        text_accent_color:
+          default: '#e5483f'
+          maxLength: 7
+          title: Text Accent Color
+          type: string
+        text_mode:
+          default: template
+          title: Text Mode
+          type: string
+        text_panel_opacity:
+          default: 82
+          maximum: 100
+          minimum: 0
+          title: Text Panel Opacity
+          type: integer
+        text_position:
+          default: auto
+          title: Text Position
+          type: string
+        text_scale:
+          default: 100
+          maximum: 140
+          minimum: 70
+          title: Text Scale
+          type: integer
+        text_template:
+          default: auto
+          title: Text Template
           type: string
       required:
         - image
@@ -1378,6 +1411,9 @@ components:
       type: object
     MvpJobOut:
       properties:
+        ai_text_retry:
+          title: Ai Text Retry
+          type: boolean
         angle:
           title: Angle
           type: string
@@ -1388,6 +1424,9 @@ components:
           title: Archive Url
         auto_retry:
           title: Auto Retry
+          type: boolean
+        can_rerender_text:
+          title: Can Rerender Text
           type: boolean
         count:
           title: Count
@@ -1471,9 +1510,43 @@ components:
         style:
           title: Style
           type: string
+        text_accent_color:
+          title: Text Accent Color
+          type: string
+        text_mode:
+          enum:
+            - template
+            - ai
+          title: Text Mode
+          type: string
+        text_panel_opacity:
+          title: Text Panel Opacity
+          type: integer
+        text_position:
+          enum:
+            - auto
+            - top-left
+            - top-center
+            - bottom-left
+          title: Text Position
+          type: string
         text_rendered:
           title: Text Rendered
           type: boolean
+        text_retry_count:
+          title: Text Retry Count
+          type: integer
+        text_scale:
+          title: Text Scale
+          type: integer
+        text_template:
+          enum:
+            - auto
+            - bestseller
+            - minimal
+            - original
+          title: Text Template
+          type: string
       required:
         - job_id
         - status
@@ -1492,6 +1565,15 @@ components:
         - text_rendered
         - auto_retry
         - retry_count
+        - text_mode
+        - text_template
+        - text_position
+        - text_scale
+        - text_accent_color
+        - text_panel_opacity
+        - ai_text_retry
+        - text_retry_count
+        - can_rerender_text
         - archive_url
         - error_message
         - effective_prompt
@@ -1570,6 +1652,53 @@ components:
         - decision
         - notes
       title: MvpQualityOut
+      type: object
+    MvpRerenderTextIn:
+      properties:
+        accent_color:
+          default: '#e5483f'
+          pattern: ^#[0-9a-fA-F]{6}$
+          title: Accent Color
+          type: string
+        panel_opacity:
+          default: 82
+          maximum: 100
+          minimum: 0
+          title: Panel Opacity
+          type: integer
+        position:
+          default: auto
+          enum:
+            - auto
+            - top-left
+            - top-center
+            - bottom-left
+          title: Position
+          type: string
+        scale:
+          default: 100
+          maximum: 140
+          minimum: 70
+          title: Scale
+          type: integer
+        template:
+          default: auto
+          enum:
+            - auto
+            - bestseller
+            - minimal
+            - original
+          title: Template
+          type: string
+        texts:
+          items:
+            type: string
+          maxItems: 30
+          title: Texts
+          type: array
+      required:
+        - texts
+      title: MvpRerenderTextIn
       type: object
     OcrResponse:
       properties:
@@ -4229,6 +4358,38 @@ paths:
                 $ref: '#/components/schemas/HTTPValidationError'
           description: Validation Error
       summary: Get Mvp Output By Index
+      tags:
+        - mvp
+  /api/mvp/jobs/{job_id}/rerender-text:
+    post:
+      operationId: rerender_mvp_text_api_mvp_jobs__job_id__rerender_text_post
+      parameters:
+        - in: path
+          name: job_id
+          required: true
+          schema:
+            title: Job Id
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MvpRerenderTextIn'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MvpJobOut'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Rerender Mvp Text
       tags:
         - mvp
   /api/mvp/jobs/{job_id}/source:

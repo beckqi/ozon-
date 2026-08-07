@@ -5,9 +5,11 @@ import * as React from 'react';
 import {
   type MvpGenerateInput,
   type MvpJobSnapshot,
+  type MvpRerenderTextInput,
   createMvpJob,
   fetchMvpJob,
   isMvpJobTerminal,
+  rerenderMvpText,
 } from '@/lib/mvp/api';
 
 export type MvpGenerationPhase = 'idle' | 'creating' | 'running' | 'success' | 'error';
@@ -32,6 +34,7 @@ export function useMvpGeneration() {
   const [phase, setPhase] = React.useState<MvpGenerationPhase>('idle');
   const [snapshot, setSnapshot] = React.useState<MvpJobSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [isRerendering, setIsRerendering] = React.useState(false);
   const controllerRef = React.useRef<AbortController | null>(null);
 
   React.useEffect(
@@ -48,6 +51,7 @@ export function useMvpGeneration() {
     setPhase('idle');
     setSnapshot(null);
     setErrorMessage(null);
+    setIsRerendering(false);
   }, []);
 
   const start = React.useCallback(async (input: MvpGenerateInput) => {
@@ -92,11 +96,43 @@ export function useMvpGeneration() {
     }
   }, []);
 
+  const rerenderText = React.useCallback(
+    async (input: MvpRerenderTextInput) => {
+      if (!snapshot || isRerendering) return;
+      const controller = new AbortController();
+      controllerRef.current?.abort();
+      controllerRef.current = controller;
+      setIsRerendering(true);
+      setErrorMessage(null);
+      try {
+        const next = await rerenderMvpText(snapshot.job_id, input, controller.signal);
+        const revision = Date.now();
+        const withRevision = (url: string) => `${url}${url.includes('?') ? '&' : '?'}v=${revision}`;
+        const outputUrls = next.output_urls.map(withRevision);
+        setSnapshot({
+          ...next,
+          output_urls: outputUrls,
+          output_url: outputUrls[0] ?? next.output_url,
+        });
+        setPhase('success');
+      } catch (error) {
+        if ((error as { name?: string }).name === 'AbortError') return;
+        setErrorMessage(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (controllerRef.current === controller) controllerRef.current = null;
+        setIsRerendering(false);
+      }
+    },
+    [isRerendering, snapshot]
+  );
+
   return {
     phase,
     snapshot,
     errorMessage,
+    isRerendering,
     start,
+    rerenderText,
     reset,
   };
 }

@@ -30,6 +30,9 @@ import {
   type MvpJobSnapshot,
   type MvpJobStage,
   type MvpQualityScore,
+  type MvpTextMode,
+  type MvpTextPosition,
+  type MvpTextTemplate,
   fetchMvpJobs,
 } from '@/lib/mvp/api';
 import { cn } from '@/lib/utils';
@@ -89,6 +92,122 @@ function formatHistoryDate(value: string): string {
   }).format(date);
 }
 
+function hexToRgba(hex: string, opacity: number): string {
+  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex.slice(1) : 'e5483f';
+  const red = Number.parseInt(clean.slice(0, 2), 16);
+  const green = Number.parseInt(clean.slice(2, 4), 16);
+  const blue = Number.parseInt(clean.slice(4, 6), 16);
+  return `rgba(${red}, ${green}, ${blue}, ${Math.max(0, Math.min(1, opacity / 100))})`;
+}
+
+function TextDesignPreview({
+  imageUrl,
+  texts,
+  template,
+  position,
+  scale,
+  accentColor,
+  panelOpacity,
+  style,
+}: {
+  imageUrl: string | null;
+  texts: string[];
+  template: MvpTextTemplate;
+  position: MvpTextPosition;
+  scale: number;
+  accentColor: string;
+  panelOpacity: number;
+  style: 'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion';
+}) {
+  const resolvedTemplate =
+    template === 'auto' ? (style === 'promotion' ? 'bestseller' : 'minimal') : template;
+  const resolvedPosition = position === 'auto' ? 'top-left' : position;
+  const cleanTexts = texts.map((text) => text.trim()).filter(Boolean);
+  const headline = cleanTexts[0] ?? '主标题预览';
+  const details = cleanTexts.slice(1, 4);
+  const positionClass =
+    resolvedPosition === 'top-center'
+      ? 'left-[10%] right-[10%] top-[6%] items-center text-center'
+      : resolvedPosition === 'bottom-left'
+        ? 'bottom-[6%] left-[5%] w-[64%] items-start text-left'
+        : 'left-[5%] top-[6%] w-[64%] items-start text-left';
+  const fontScale = scale / 100;
+  const accent = hexToRgba(accentColor, panelOpacity);
+
+  return (
+    <div className="relative aspect-square overflow-hidden rounded-std border border-border-subtle bg-surface-03">
+      {imageUrl ? (
+        <img src={imageUrl} alt="文案排版实时预览" className="h-full w-full object-contain" />
+      ) : (
+        <div className="flex h-full items-center justify-center text-xs text-ink-muted">
+          上传图片后显示实时排版预览
+        </div>
+      )}
+      {imageUrl ? (
+        <div className={cn('absolute flex flex-col gap-2', positionClass)}>
+          {resolvedTemplate === 'bestseller' ? (
+            <>
+              <span
+                className="max-w-full rounded-lg px-3 py-2 font-semibold leading-tight text-white shadow-sm"
+                style={{
+                  backgroundColor: accent,
+                  fontSize: `${Math.max(14, 24 * fontScale)}px`,
+                }}
+              >
+                {headline}
+              </span>
+              {details.map((text) => (
+                <span
+                  key={text}
+                  className="rounded-full border bg-white/90 px-3 py-1 font-medium"
+                  style={{ color: accentColor, borderColor: accentColor }}
+                >
+                  {text}
+                </span>
+              ))}
+            </>
+          ) : resolvedTemplate === 'original' ? (
+            <>
+              <span
+                className="font-semibold leading-tight text-slate-900 [text-shadow:0_1px_1px_rgba(255,255,255,0.8)]"
+                style={{ fontSize: `${Math.max(15, 25 * fontScale)}px` }}
+              >
+                {headline}
+              </span>
+              {details.map((text) => (
+                <span
+                  key={text}
+                  className="rounded-md px-3 py-1 font-medium text-white"
+                  style={{ backgroundColor: accent }}
+                >
+                  {text}
+                </span>
+              ))}
+            </>
+          ) : (
+            <div className="flex max-w-full gap-3">
+              <span className="w-1.5 shrink-0 rounded-full" style={{ backgroundColor: accent }} />
+              <div className="flex min-w-0 flex-col gap-1.5 text-slate-900 [text-shadow:0_1px_1px_rgba(255,255,255,0.75)]">
+                <span
+                  className="font-semibold leading-tight"
+                  style={{ fontSize: `${Math.max(15, 24 * fontScale)}px` }}
+                >
+                  {headline}
+                </span>
+                {details.map((text) => (
+                  <span key={text} className="text-sm font-medium">
+                    {text}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function stageStatusText(
   phase: ReturnType<typeof useMvpGeneration>['phase'],
   stage: MvpJobStage
@@ -111,6 +230,13 @@ export default function MvpPage() {
   const [storedKeyLoaded, setStoredKeyLoaded] = React.useState(false);
   const [count, setCount] = React.useState(1);
   const [autoRetry, setAutoRetry] = React.useState(false);
+  const [textMode, setTextMode] = React.useState<MvpTextMode>('template');
+  const [textTemplate, setTextTemplate] = React.useState<MvpTextTemplate>('auto');
+  const [textPosition, setTextPosition] = React.useState<MvpTextPosition>('auto');
+  const [textScale, setTextScale] = React.useState(100);
+  const [textAccentColor, setTextAccentColor] = React.useState('#e5483f');
+  const [textPanelOpacity, setTextPanelOpacity] = React.useState(82);
+  const [aiTextRetry, setAiTextRetry] = React.useState(true);
   const [history, setHistory] = React.useState<MvpJobSnapshot[]>([]);
   const [style, setStyle] = React.useState<
     'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion'
@@ -161,7 +287,8 @@ export default function MvpPage() {
     return () => controller.abort();
   }, [generation.phase]);
 
-  const isBusy = generation.phase === 'creating' || generation.phase === 'running';
+  const isBusy =
+    generation.phase === 'creating' || generation.phase === 'running' || generation.isRerendering;
   const activeStage = generation.snapshot?.stage ?? 'upload';
   const activeStageIndex = STAGES.findIndex((stage) => stage.id === activeStage);
   const progress =
@@ -216,12 +343,20 @@ export default function MvpPage() {
         quality: 'medium',
         count,
         autoRetry,
+        textMode,
+        textTemplate,
+        textPosition,
+        textScale,
+        textAccentColor,
+        textPanelOpacity,
+        aiTextRetry,
         ocrTexts:
           ocr.phase === 'ready' ? ocr.texts.map((text) => text.trim()).filter(Boolean) : undefined,
       });
     },
     [
       angle,
+      aiTextRetry,
       apiKey,
       autoRetry,
       count,
@@ -233,8 +368,36 @@ export default function MvpPage() {
       ocr.texts,
       prompt,
       style,
+      textAccentColor,
+      textMode,
+      textPanelOpacity,
+      textPosition,
+      textScale,
+      textTemplate,
     ]
   );
+
+  const handleRerenderText = React.useCallback(() => {
+    const texts = ocr.texts.map((text) => text.trim()).filter(Boolean);
+    if (!generation.snapshot?.can_rerender_text || texts.length === 0) return;
+    void generation.rerenderText({
+      texts,
+      template: textTemplate,
+      position: textPosition,
+      scale: textScale,
+      accentColor: textAccentColor,
+      panelOpacity: textPanelOpacity,
+    });
+  }, [
+    generation.rerenderText,
+    generation.snapshot?.can_rerender_text,
+    ocr.texts,
+    textAccentColor,
+    textPanelOpacity,
+    textPosition,
+    textScale,
+    textTemplate,
+  ]);
 
   const handleReset = React.useCallback(() => {
     generation.reset();
@@ -559,7 +722,240 @@ export default function MvpPage() {
 
               <Card>
                 <CardHeader>
-                  <CardTitle>3. 生成偏好</CardTitle>
+                  <CardTitle>3. 文案设计模式</CardTitle>
+                  <CardDescription>准确模板与 AI 自由排版都可使用</CardDescription>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-s-4">
+                  <div className="grid grid-cols-2 gap-s-2">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      className={cn(
+                        'rounded-std border p-s-3 text-left transition-colors',
+                        textMode === 'template'
+                          ? 'border-accent bg-accent-wash'
+                          : 'border-border-subtle bg-surface-02 hover:border-border-strong'
+                      )}
+                      onClick={() => setTextMode('template')}
+                    >
+                      <span className="block text-sm font-medium text-ink-primary">
+                        精准模板排版
+                      </span>
+                      <span className="mt-1 block text-[11px] leading-5 text-ink-muted">
+                        文字 100% 准确，生成后可免费改版
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      className={cn(
+                        'rounded-std border p-s-3 text-left transition-colors',
+                        textMode === 'ai'
+                          ? 'border-accent bg-accent-wash'
+                          : 'border-border-subtle bg-surface-02 hover:border-border-strong'
+                      )}
+                      onClick={() => setTextMode('ai')}
+                    >
+                      <span className="block text-sm font-medium text-ink-primary">
+                        AI 自由排版
+                      </span>
+                      <span className="mt-1 block text-[11px] leading-5 text-ink-muted">
+                        Img-2 直接融合文字，效果更自由
+                      </span>
+                    </button>
+                  </div>
+
+                  {textMode === 'template' ? (
+                    <>
+                      <TextDesignPreview
+                        imageUrl={previewUrl}
+                        texts={ocr.texts}
+                        template={textTemplate}
+                        position={textPosition}
+                        scale={textScale}
+                        accentColor={textAccentColor}
+                        panelOpacity={textPanelOpacity}
+                        style={style}
+                      />
+                      <div className="grid grid-cols-2 gap-s-3">
+                        <div className="flex flex-col gap-s-2">
+                          <label
+                            htmlFor="mvp-text-template"
+                            className="text-sm font-medium text-ink-secondary"
+                          >
+                            排版模板
+                          </label>
+                          <select
+                            id="mvp-text-template"
+                            value={textTemplate}
+                            disabled={isBusy}
+                            className={fieldClassName}
+                            onChange={(event) =>
+                              setTextTemplate(event.currentTarget.value as MvpTextTemplate)
+                            }
+                          >
+                            <option value="auto">智能推荐</option>
+                            <option value="bestseller">平台爆款</option>
+                            <option value="minimal">高级极简</option>
+                            <option value="original">原图复刻</option>
+                          </select>
+                        </div>
+                        <div className="flex flex-col gap-s-2">
+                          <label
+                            htmlFor="mvp-text-position"
+                            className="text-sm font-medium text-ink-secondary"
+                          >
+                            文案位置
+                          </label>
+                          <select
+                            id="mvp-text-position"
+                            value={textPosition}
+                            disabled={isBusy}
+                            className={fieldClassName}
+                            onChange={(event) =>
+                              setTextPosition(event.currentTarget.value as MvpTextPosition)
+                            }
+                          >
+                            <option value="auto">自动避让商品</option>
+                            <option value="top-left">左上</option>
+                            <option value="top-center">顶部居中</option>
+                            <option value="bottom-left">左下</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-[92px_1fr] items-center gap-s-3">
+                        <label
+                          htmlFor="mvp-text-color"
+                          className="text-sm font-medium text-ink-secondary"
+                        >
+                          主题色
+                        </label>
+                        <div className="flex items-center gap-s-2">
+                          <input
+                            id="mvp-text-color"
+                            type="color"
+                            value={textAccentColor}
+                            disabled={isBusy}
+                            className="h-10 w-12 cursor-pointer rounded-input border border-border-strong bg-surface-02 p-1"
+                            onChange={(event) => setTextAccentColor(event.currentTarget.value)}
+                          />
+                          <input
+                            type="text"
+                            value={textAccentColor}
+                            maxLength={7}
+                            disabled={isBusy}
+                            aria-label="文案主题色十六进制"
+                            className={cn(fieldClassName, 'font-mono')}
+                            onChange={(event) => {
+                              const value = event.currentTarget.value;
+                              if (/^#[0-9a-fA-F]{0,6}$/.test(value)) setTextAccentColor(value);
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-s-2">
+                        <div className="flex items-center justify-between text-sm">
+                          <label
+                            htmlFor="mvp-text-scale"
+                            className="font-medium text-ink-secondary"
+                          >
+                            字号
+                          </label>
+                          <span className="font-mono text-xs text-accent">{textScale}%</span>
+                        </div>
+                        <input
+                          id="mvp-text-scale"
+                          type="range"
+                          min={70}
+                          max={140}
+                          step={5}
+                          value={textScale}
+                          disabled={isBusy}
+                          className="h-2 w-full cursor-pointer accent-[var(--accent)]"
+                          onChange={(event) => setTextScale(Number(event.currentTarget.value))}
+                        />
+                      </div>
+
+                      <div className="flex flex-col gap-s-2">
+                        <div className="flex items-center justify-between text-sm">
+                          <label
+                            htmlFor="mvp-text-opacity"
+                            className="font-medium text-ink-secondary"
+                          >
+                            色块透明度
+                          </label>
+                          <span className="font-mono text-xs text-accent">{textPanelOpacity}%</span>
+                        </div>
+                        <input
+                          id="mvp-text-opacity"
+                          type="range"
+                          min={20}
+                          max={100}
+                          step={5}
+                          value={textPanelOpacity}
+                          disabled={isBusy}
+                          className="h-2 w-full cursor-pointer accent-[var(--accent)]"
+                          onChange={(event) =>
+                            setTextPanelOpacity(Number(event.currentTarget.value))
+                          }
+                        />
+                      </div>
+
+                      {generation.snapshot?.can_rerender_text ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={
+                            generation.isRerendering || ocr.texts.every((text) => !text.trim())
+                          }
+                          onClick={handleRerenderText}
+                        >
+                          {generation.isRerendering ? (
+                            <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                          )}
+                          {generation.isRerendering ? '正在免费重排' : '应用到结果（不调用 AI）'}
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="space-y-s-3 rounded-std border border-warning/30 bg-warning/10 p-s-3">
+                      <div className="flex items-start gap-s-2">
+                        <Sparkles
+                          aria-hidden="true"
+                          className="mt-0.5 h-4 w-4 shrink-0 text-warning"
+                        />
+                        <p className="text-xs leading-5 text-ink-secondary">
+                          Img-2
+                          将直接绘制并融合已确认文案。画面通常更自然，但中文仍可能错字，且无法像模板模式一样免费换版。
+                        </p>
+                      </div>
+                      <label className="flex cursor-pointer items-start gap-s-2 text-xs text-ink-secondary">
+                        <input
+                          type="checkbox"
+                          checked={aiTextRetry}
+                          disabled={isBusy}
+                          className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                          onChange={(event) => setAiTextRetry(event.currentTarget.checked)}
+                        />
+                        <span>
+                          OCR 不到 100% 时自动再生成 1 次
+                          <span className="mt-0.5 block text-ink-muted">
+                            最多额外调用 {count} 次，系统优先保留文字更准确的版本。
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>4. 生成偏好</CardTitle>
                   <CardDescription>生成前确认风格、视角、保真强度与调用成本</CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-s-4">
@@ -713,6 +1109,9 @@ export default function MvpPage() {
                     </span>
                     <span className="rounded-pill border border-border-subtle px-s-2 py-1">
                       {count} 张生成
+                    </span>
+                    <span className="rounded-pill border border-border-subtle px-s-2 py-1">
+                      {textMode === 'template' ? '精准模板文案' : 'AI 自由排版'}
                     </span>
                     {autoRetry ? (
                       <span className="rounded-pill border border-warning/30 bg-warning/10 px-s-2 py-1 text-warning">
@@ -1062,6 +1461,15 @@ export default function MvpPage() {
                           {generation.snapshot.text_rendered ? (
                             <Badge className="border-success/30 bg-success/10 text-success">
                               程序精确排版
+                            </Badge>
+                          ) : generation.snapshot.text_mode === 'ai' ? (
+                            <Badge className="border-accent/30 bg-accent-wash text-accent">
+                              AI 自由排版
+                            </Badge>
+                          ) : null}
+                          {generation.snapshot.text_retry_count > 0 ? (
+                            <Badge className="border-warning/30 bg-warning/10 text-warning">
+                              文案自动重试 {generation.snapshot.text_retry_count} 次
                             </Badge>
                           ) : null}
                         </div>

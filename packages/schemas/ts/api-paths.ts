@@ -790,6 +790,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mvp/jobs/{job_id}/rerender-text": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rerender Mvp Text */
+        post: operations["rerender_mvp_text_api_mvp_jobs__job_id__rerender_text_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mvp/jobs/{job_id}/source": {
         parameters: {
             query?: never;
@@ -1350,6 +1367,11 @@ export interface components {
         /** Body_create_mvp_generation_api_mvp_generate_post */
         Body_create_mvp_generation_api_mvp_generate_post: {
             /**
+             * Ai Text Retry
+             * @default true
+             */
+            ai_text_retry: boolean;
+            /**
              * Angle
              * @default original
              */
@@ -1401,6 +1423,36 @@ export interface components {
              * @default clean-studio
              */
             style: string;
+            /**
+             * Text Accent Color
+             * @default #e5483f
+             */
+            text_accent_color: string;
+            /**
+             * Text Mode
+             * @default template
+             */
+            text_mode: string;
+            /**
+             * Text Panel Opacity
+             * @default 82
+             */
+            text_panel_opacity: number;
+            /**
+             * Text Position
+             * @default auto
+             */
+            text_position: string;
+            /**
+             * Text Scale
+             * @default 100
+             */
+            text_scale: number;
+            /**
+             * Text Template
+             * @default auto
+             */
+            text_template: string;
         };
         /** ComplianceOut */
         ComplianceOut: {
@@ -2000,12 +2052,16 @@ export interface components {
         };
         /** MvpJobOut */
         MvpJobOut: {
+            /** Ai Text Retry */
+            ai_text_retry: boolean;
             /** Angle */
             angle: string;
             /** Archive Url */
             archive_url: string | null;
             /** Auto Retry */
             auto_retry: boolean;
+            /** Can Rerender Text */
+            can_rerender_text: boolean;
             /** Count */
             count: number;
             /** Created At */
@@ -2053,8 +2109,31 @@ export interface components {
             status: "queued" | "running" | "succeeded" | "failed";
             /** Style */
             style: string;
+            /** Text Accent Color */
+            text_accent_color: string;
+            /**
+             * Text Mode
+             * @enum {string}
+             */
+            text_mode: "template" | "ai";
+            /** Text Panel Opacity */
+            text_panel_opacity: number;
+            /**
+             * Text Position
+             * @enum {string}
+             */
+            text_position: "auto" | "top-left" | "top-center" | "bottom-left";
             /** Text Rendered */
             text_rendered: boolean;
+            /** Text Retry Count */
+            text_retry_count: number;
+            /** Text Scale */
+            text_scale: number;
+            /**
+             * Text Template
+             * @enum {string}
+             */
+            text_template: "auto" | "bestseller" | "minimal" | "original";
         };
         /** MvpOcrOut */
         MvpOcrOut: {
@@ -2092,6 +2171,38 @@ export interface components {
             text_accuracy: number | null;
             /** Visual Change */
             visual_change: number;
+        };
+        /** MvpRerenderTextIn */
+        MvpRerenderTextIn: {
+            /**
+             * Accent Color
+             * @default #e5483f
+             */
+            accent_color: string;
+            /**
+             * Panel Opacity
+             * @default 82
+             */
+            panel_opacity: number;
+            /**
+             * Position
+             * @default auto
+             * @enum {string}
+             */
+            position: "auto" | "top-left" | "top-center" | "bottom-left";
+            /**
+             * Scale
+             * @default 100
+             */
+            scale: number;
+            /**
+             * Template
+             * @default auto
+             * @enum {string}
+             */
+            template: "auto" | "bestseller" | "minimal" | "original";
+            /** Texts */
+            texts: string[];
         };
         /** OcrResponse */
         OcrResponse: {
@@ -4163,6 +4274,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rerender_mvp_text_api_mvp_jobs__job_id__rerender_text_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MvpRerenderTextIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MvpJobOut"];
                 };
             };
             /** @description Validation Error */

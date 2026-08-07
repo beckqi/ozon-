@@ -242,6 +242,104 @@ class MvpRouteTest(unittest.TestCase):
         self.assertEqual(terminal["retry_count"], 1)
         self.assertEqual(terminal["quality_scores"][0]["overall"], 91)
 
+    def test_ai_text_mode_retries_ocr_mismatch_without_program_overlay(self) -> None:
+        mismatched = mvp_route.ImageQualityResult(
+            overall=70,
+            product_similarity=90,
+            color_consistency=80,
+            visual_change=20,
+            text_accuracy=50,
+            decision="review",
+            notes=("文字不完整",),
+        )
+        matched = mvp_route.ImageQualityResult(
+            overall=92,
+            product_similarity=88,
+            color_consistency=84,
+            visual_change=25,
+            text_accuracy=100,
+            decision="pass",
+            notes=("通过",),
+        )
+        with (
+            patch.object(
+                mvp_route,
+                "_generate_linkai_sync",
+                side_effect=[_png_bytes((30, 30, 30)), _png_bytes((220, 220, 220))],
+            ) as run,
+            patch.object(
+                mvp_route,
+                "score_generated_image",
+                side_effect=[mismatched, matched],
+            ),
+            patch.object(mvp_route, "render_confirmed_texts") as render,
+        ):
+            response = self.client.post(
+                "/api/mvp/generate",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+                data={
+                    "api_key": "sk-valid-enough-key",
+                    "text_mode": "ai",
+                    "ai_text_retry": "true",
+                    "ocr_texts_json": json.dumps(["双面毛巾", "40×40CM"]),
+                },
+            )
+            terminal = self._wait_for_terminal(response.json()["job_id"])
+
+        self.assertEqual(run.call_count, 2)
+        render.assert_not_called()
+        self.assertEqual(terminal["text_mode"], "ai")
+        self.assertFalse(terminal["text_rendered"])
+        self.assertEqual(terminal["text_retry_count"], 1)
+        self.assertEqual(terminal["quality_scores"][0]["text_accuracy"], 100)
+        self.assertIn("上一次 OCR 未完全匹配", run.call_args.kwargs["prompt"])
+
+    def test_template_result_can_be_rerendered_without_generation_call(self) -> None:
+        with patch.object(mvp_route, "_generate_linkai_sync", return_value=_png_bytes()):
+            response = self.client.post(
+                "/api/mvp/generate",
+                files={"image": ("product.png", _png_bytes(), "image/png")},
+                data={
+                    "api_key": "sk-valid-enough-key",
+                    "ocr_texts_json": json.dumps(["初始标题", "初始规格"]),
+                },
+            )
+            terminal = self._wait_for_terminal(response.json()["job_id"])
+
+        self.assertTrue(terminal["can_rerender_text"])
+        with (
+            patch.object(
+                mvp_route,
+                "render_confirmed_texts",
+                return_value=_png_bytes((20, 180, 120)),
+            ) as render,
+            patch.object(
+                mvp_route,
+                "_detect_texts_safely",
+                return_value=("ready", ["新标题", "新规格"]),
+            ),
+        ):
+            rerendered = self.client.post(
+                f"/api/mvp/jobs/{terminal['job_id']}/rerender-text",
+                json={
+                    "texts": ["新标题", "新规格"],
+                    "template": "bestseller",
+                    "position": "top-left",
+                    "scale": 112,
+                    "accent_color": "#ff4d35",
+                    "panel_opacity": 76,
+                },
+            )
+
+        self.assertEqual(rerendered.status_code, 200)
+        body = rerendered.json()
+        self.assertEqual(body["text_template"], "bestseller")
+        self.assertEqual(body["text_scale"], 112)
+        self.assertEqual(body["ocr"]["texts"], ["新标题", "新规格"])
+        options = render.call_args.kwargs["options"]
+        self.assertEqual(options.accent_color, "#ff4d35")
+        self.assertEqual(options.panel_opacity, 76)
+
     def test_completed_job_survives_memory_reset_and_downloads_archive(self) -> None:
         key = "sk-history-test-secret"
         with patch.object(mvp_route, "_generate_linkai_sync", return_value=_png_bytes()):

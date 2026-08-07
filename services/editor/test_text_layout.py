@@ -5,7 +5,7 @@ import unittest
 
 from PIL import Image, ImageChops
 
-from services.editor.text_layout import render_confirmed_texts
+from services.editor.text_layout import TextLayoutOptions, render_confirmed_texts
 
 
 def _blank() -> bytes:
@@ -31,6 +31,32 @@ class TextLayoutTest(unittest.TestCase):
                 before.convert("RGB"), after.convert("RGB")
             )
             self.assertIsNotNone(difference.getbbox())
+
+    def test_templates_produce_distinct_designs(self) -> None:
+        original = _blank()
+        texts = ["小辫子双面毛巾", "规格：40×40CM"]
+        bestseller = render_confirmed_texts(
+            original,
+            texts,
+            options=TextLayoutOptions(
+                template="bestseller",
+                position="top-left",
+                accent_color="#ff4d35",
+            ),
+        )
+        minimal = render_confirmed_texts(
+            original,
+            texts,
+            options=TextLayoutOptions(
+                template="minimal",
+                position="top-center",
+                accent_color="#2f7f72",
+            ),
+        )
+
+        self.assertNotEqual(bestseller, minimal)
+        with Image.open(io.BytesIO(bestseller)) as image:
+            self.assertEqual(image.size, (512, 512))
 
 
 if __name__ == "__main__":
