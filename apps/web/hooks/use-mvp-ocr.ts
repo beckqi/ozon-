@@ -2,7 +2,7 @@
 
 import * as React from 'react';
 
-import { type MvpOcrSnapshot, analyzeMvpImage } from '@/lib/mvp/api';
+import { type MvpOcrSnapshot, type MvpStyleRecommendation, analyzeMvpImage } from '@/lib/mvp/api';
 
 export type MvpOcrPhase = 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
 
@@ -15,6 +15,10 @@ export function useMvpOcr() {
   const [phase, setPhase] = React.useState<MvpOcrPhase>('idle');
   const [items, setItems] = React.useState<EditableOcrText[]>([]);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [detectedCategory, setDetectedCategory] = React.useState('通用商品');
+  const [styleRecommendations, setStyleRecommendations] = React.useState<MvpStyleRecommendation[]>(
+    []
+  );
   const controllerRef = React.useRef<AbortController | null>(null);
   const nextIdRef = React.useRef(1);
 
@@ -32,11 +36,15 @@ export function useMvpOcr() {
     setPhase('loading');
     setItems([]);
     setErrorMessage(null);
+    setDetectedCategory('通用商品');
+    setStyleRecommendations([]);
 
     try {
       const result: MvpOcrSnapshot = await analyzeMvpImage(image, controller.signal);
       if (controller.signal.aborted) return;
       setItems(result.texts.map((value) => ({ id: `ocr-${nextIdRef.current++}`, value })));
+      setDetectedCategory(result.detectedCategory);
+      setStyleRecommendations(result.styleRecommendations);
       setPhase(result.status === 'unavailable' ? 'unavailable' : 'ready');
     } catch (error) {
       if ((error as { name?: string }).name === 'AbortError') return;
@@ -53,6 +61,8 @@ export function useMvpOcr() {
     setPhase('idle');
     setItems([]);
     setErrorMessage(null);
+    setDetectedCategory('通用商品');
+    setStyleRecommendations([]);
   }, []);
 
   const updateText = React.useCallback((id: string, value: string) => {
@@ -77,6 +87,8 @@ export function useMvpOcr() {
     items,
     texts,
     errorMessage,
+    detectedCategory,
+    styleRecommendations,
     analyze,
     reset,
     updateText,

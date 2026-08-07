@@ -141,7 +141,7 @@ class MvpRouteTest(unittest.TestCase):
         with patch.object(
             mvp_route,
             "_detect_texts_safely",
-            return_value=("ready", ["原始卖点", "500ml"]),
+            return_value=("ready", ["每日坚果", "净含量 500g"]),
         ):
             response = self.client.post(
                 "/api/mvp/analyze",
@@ -150,8 +150,13 @@ class MvpRouteTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ready")
-        self.assertEqual(response.json()["texts"], ["原始卖点", "500ml"])
+        self.assertEqual(response.json()["texts"], ["每日坚果", "净含量 500g"])
         self.assertFalse(response.json()["confirmed"])
+        self.assertEqual(response.json()["detected_category"], "食品饮料")
+        self.assertEqual(
+            response.json()["style_recommendations"][0]["style"],
+            "food-appetite",
+        )
 
     def test_confirmed_ocr_text_replaces_automatic_ocr_for_generation(self) -> None:
         confirmed = ["用户修改后的卖点", "规格 2 件装"]

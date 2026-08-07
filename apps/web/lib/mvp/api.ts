@@ -2,6 +2,29 @@ export type MvpJobStatus = 'queued' | 'pending' | 'running' | 'succeeded' | 'rea
 export type MvpTextMode = 'template' | 'ai';
 export type MvpTextTemplate = 'auto' | 'bestseller' | 'minimal' | 'original';
 export type MvpTextPosition = 'auto' | 'top-left' | 'top-center' | 'bottom-left';
+export type MvpStyleId =
+  | 'smart-auto'
+  | 'white-background'
+  | 'clean-studio'
+  | 'premium-minimal'
+  | 'premium-color'
+  | 'dark-luxury'
+  | 'lifestyle'
+  | 'natural-fresh'
+  | 'flat-lay'
+  | 'material-macro'
+  | 'bundle-display'
+  | 'multi-angle'
+  | 'promotion'
+  | 'seasonal'
+  | 'creative-floating'
+  | 'tech-futuristic'
+  | 'food-appetite'
+  | 'beauty-luxury'
+  | 'playful'
+  | 'model-showcase'
+  | 'ugc-authentic'
+  | 'before-after';
 
 export type MvpJobStage =
   | 'upload'
@@ -16,7 +39,7 @@ export interface MvpGenerateInput {
   image: File;
   apiKey: string;
   prompt: string;
-  style: 'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion';
+  style: MvpStyleId;
   angle: 'original' | 'slight-left' | 'slight-right' | 'top-down';
   fidelity: 'strict' | 'balanced' | 'creative';
   resolution?: '1K' | '2K' | '4K';
@@ -37,6 +60,14 @@ export interface MvpOcrSnapshot {
   status: 'pending' | 'ready' | 'empty' | 'unavailable';
   texts: string[];
   confirmed: boolean;
+  detectedCategory: string;
+  styleRecommendations: MvpStyleRecommendation[];
+}
+
+export interface MvpStyleRecommendation {
+  style: Exclude<MvpStyleId, 'smart-auto'>;
+  label: string;
+  reason: string;
 }
 
 export interface MvpQualityScore {
@@ -200,7 +231,22 @@ function normalizeOcr(value: unknown): MvpOcrSnapshot {
         (item): item is string => typeof item === 'string' && Boolean(item.trim())
       )
     : [];
-  return { status, texts, confirmed: record.confirmed === true };
+  const styleRecommendations = Array.isArray(record.style_recommendations)
+    ? record.style_recommendations.flatMap((item) => {
+        const recommendation = asRecord(item);
+        const style = asString(recommendation.style) as MvpStyleRecommendation['style'] | null;
+        const label = asString(recommendation.label);
+        const reason = asString(recommendation.reason);
+        return style && label && reason ? [{ style, label, reason }] : [];
+      })
+    : [];
+  return {
+    status,
+    texts,
+    confirmed: record.confirmed === true,
+    detectedCategory: asString(record.detected_category) ?? '通用商品',
+    styleRecommendations,
+  };
 }
 
 function normalizeQualityScores(value: unknown): MvpQualityScore[] {

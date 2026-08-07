@@ -1420,7 +1420,7 @@ export interface components {
             resolution: string;
             /**
              * Style
-             * @default clean-studio
+             * @default smart-auto
              */
             style: string;
             /**
@@ -2143,10 +2143,17 @@ export interface components {
              */
             confirmed: boolean;
             /**
+             * Detected Category
+             * @default 通用商品
+             */
+            detected_category: string;
+            /**
              * Status
              * @enum {string}
              */
             status: "pending" | "ready" | "empty" | "unavailable";
+            /** Style Recommendations */
+            style_recommendations?: components["schemas"]["MvpStyleRecommendationOut"][];
             /** Texts */
             texts: string[];
         };
@@ -2203,6 +2210,15 @@ export interface components {
             template: "auto" | "bestseller" | "minimal" | "original";
             /** Texts */
             texts: string[];
+        };
+        /** MvpStyleRecommendationOut */
+        MvpStyleRecommendationOut: {
+            /** Label */
+            label: string;
+            /** Reason */
+            reason: string;
+            /** Style */
+            style: string;
         };
         /** OcrResponse */
         OcrResponse: {

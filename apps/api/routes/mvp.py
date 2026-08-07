@@ -33,6 +33,12 @@ from services.editor.foreground import (
     extract_foreground_mask,
 )
 from services.editor.image_quality import ImageQualityResult, score_generated_image
+from services.editor.style_catalog import (
+    AUTO_STYLE_ID,
+    STYLE_BY_ID,
+    STYLE_PRESETS,
+    recommend_styles,
+)
 from services.editor.text_layout import (
     TextLayoutOptions,
     TextPosition,
@@ -93,10 +99,18 @@ class _MvpJob:
     error_message: str | None = None
 
 
+class MvpStyleRecommendationOut(BaseModel):
+    style: str
+    label: str
+    reason: str
+
+
 class MvpOcrOut(BaseModel):
     status: MvpOcrStatus
     texts: list[str]
     confirmed: bool = False
+    detected_category: str = "通用商品"
+    style_recommendations: list[MvpStyleRecommendationOut] = Field(default_factory=list)
 
 
 class MvpQualityOut(BaseModel):
@@ -181,12 +195,7 @@ _JOBS: dict[str, _MvpJob] = {}
 _TASKS: dict[str, asyncio.Task[None]] = {}
 _RUNNING_LIMIT = asyncio.Semaphore(_MAX_RUNNING_JOBS)
 
-_STYLE_PROMPTS = {
-    "clean-studio": "干净高级的电商摄影棚风格，柔和但有层次的商业布光，背景简洁，主体突出",
-    "premium-color": "与商品主色协调的高级色块背景，现代电商海报构图，克制而精致",
-    "lifestyle": "真实自然的轻场景陈列，环境服务于商品，不加入抢眼或无关道具",
-    "promotion": "有促销氛围的拼多多主图构图，视觉有冲击力，但保持清楚、可信和不过度拥挤",
-}
+_STYLE_PROMPTS = {preset.style_id: preset.prompt for preset in STYLE_PRESETS}
 
 _ANGLE_PROMPTS = {
     "original": "严格保持参考图中的商品朝向、透视和摆放角度",
@@ -580,7 +589,9 @@ def _parse_confirmed_texts(value: str | None) -> list[str] | None:
 def _layout_options(job: _MvpJob) -> TextLayoutOptions:
     template = job.text_template
     if template == "auto":
-        template = "bestseller" if job.style == "promotion" else "minimal"
+        template = (
+            "bestseller" if job.style in {"promotion", "seasonal"} else "minimal"
+        )
     return TextLayoutOptions(
         template=template,
         position=job.text_position,
@@ -1341,7 +1352,23 @@ async def analyze_mvp_image(
     image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
     _inspect_image(image_bytes, image.content_type)
     status, texts = await asyncio.to_thread(_detect_texts_safely, image_bytes)
-    return MvpOcrOut(status=status, texts=texts, confirmed=False)
+    detected_category, recommendations = await asyncio.to_thread(
+        recommend_styles, image_bytes, texts
+    )
+    return MvpOcrOut(
+        status=status,
+        texts=texts,
+        confirmed=False,
+        detected_category=detected_category,
+        style_recommendations=[
+            MvpStyleRecommendationOut(
+                style=item.style_id,
+                label=item.label,
+                reason=item.reason,
+            )
+            for item in recommendations
+        ],
+    )
 
 
 @router.post("/generate", response_model=MvpJobOut, status_code=202)
@@ -1349,7 +1376,7 @@ async def create_mvp_generation(
     image: Annotated[UploadFile, File(description="商品主图")],
     api_key: Annotated[str, Form(description="LingkeAI API Key")],
     prompt: Annotated[str, Form(max_length=4_000)] = "",
-    style: Annotated[str, Form()] = "clean-studio",
+    style: Annotated[str, Form()] = AUTO_STYLE_ID,
     angle: Annotated[str, Form()] = "original",
     fidelity: Annotated[str, Form()] = "strict",
     resolution: Annotated[str, Form()] = "2K",
@@ -1368,7 +1395,11 @@ async def create_mvp_generation(
     clean_key = _normalise_api_key(api_key)
     if len(clean_key) < 8 or len(clean_key) > 512:
         raise HTTPException(status_code=422, detail="请输入有效的灵客 AI Key")
-    clean_style = _validate_choice(style, _STYLE_PROMPTS, "style")
+    requested_style = style.strip()
+    if requested_style != AUTO_STYLE_ID:
+        clean_style = _validate_choice(requested_style, _STYLE_PROMPTS, "style")
+    else:
+        clean_style = AUTO_STYLE_ID
     clean_angle = _validate_choice(angle, _ANGLE_PROMPTS, "angle")
     clean_fidelity = _validate_choice(fidelity, _FIDELITY_PROMPTS, "fidelity")
     clean_resolution = resolution.strip().upper()
@@ -1396,6 +1427,16 @@ async def create_mvp_generation(
 
     image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
     mime_type, extension = _inspect_image(image_bytes, image.content_type)
+    if clean_style == AUTO_STYLE_ID:
+        _detected_category, recommendations = await asyncio.to_thread(
+            recommend_styles,
+            image_bytes,
+            confirmed_texts or [],
+            extra_text=prompt,
+        )
+        clean_style = recommendations[0].style_id
+    if clean_style not in STYLE_BY_ID:
+        raise HTTPException(status_code=422, detail="不支持的画面风格")
     job_id = f"mvp_{uuid.uuid4().hex}"
     job_dir = imagegen_output_dir() / "mvp" / job_id
     job_dir.mkdir(parents=True, exist_ok=True)

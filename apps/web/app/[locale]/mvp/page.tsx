@@ -30,6 +30,7 @@ import {
   type MvpJobSnapshot,
   type MvpJobStage,
   type MvpQualityScore,
+  type MvpStyleId,
   type MvpTextMode,
   type MvpTextPosition,
   type MvpTextTemplate,
@@ -40,6 +41,53 @@ import { cn } from '@/lib/utils';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const ACCEPTED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const API_KEY_STORAGE_KEY = 'viskit:mvp:lingke-api-key';
+
+const STYLE_GROUPS: ReadonlyArray<{
+  label: string;
+  options: ReadonlyArray<{ value: Exclude<MvpStyleId, 'smart-auto'>; label: string }>;
+}> = [
+  {
+    label: '基础商业',
+    options: [
+      { value: 'white-background', label: '纯白标准主图' },
+      { value: 'clean-studio', label: '明亮商业棚拍' },
+      { value: 'premium-minimal', label: '高级极简' },
+      { value: 'premium-color', label: '品牌色块' },
+      { value: 'dark-luxury', label: '暗调奢华' },
+    ],
+  },
+  {
+    label: '场景与细节',
+    options: [
+      { value: 'lifestyle', label: '自然生活场景' },
+      { value: 'natural-fresh', label: '清新自然' },
+      { value: 'flat-lay', label: '平铺俯拍' },
+      { value: 'material-macro', label: '材质微距' },
+      { value: 'bundle-display', label: '套装组合陈列' },
+      { value: 'multi-angle', label: '多角度展示' },
+    ],
+  },
+  {
+    label: '营销广告',
+    options: [
+      { value: 'promotion', label: '平台爆款促销' },
+      { value: 'seasonal', label: '节日营销' },
+      { value: 'creative-floating', label: '创意悬浮广告' },
+    ],
+  },
+  {
+    label: '品类专用',
+    options: [
+      { value: 'tech-futuristic', label: '科技未来感' },
+      { value: 'food-appetite', label: '食品食欲氛围' },
+      { value: 'beauty-luxury', label: '美妆轻奢' },
+      { value: 'playful', label: '母婴童趣' },
+      { value: 'model-showcase', label: '服饰模特展示' },
+      { value: 'ugc-authentic', label: 'UGC 真实买家秀' },
+      { value: 'before-after', label: '使用前后对比' },
+    ],
+  },
+];
 
 const STAGES: ReadonlyArray<{
   id: MvpJobStage;
@@ -117,10 +165,14 @@ function TextDesignPreview({
   scale: number;
   accentColor: string;
   panelOpacity: number;
-  style: 'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion';
+  style: MvpStyleId;
 }) {
   const resolvedTemplate =
-    template === 'auto' ? (style === 'promotion' ? 'bestseller' : 'minimal') : template;
+    template === 'auto'
+      ? style === 'promotion' || style === 'seasonal'
+        ? 'bestseller'
+        : 'minimal'
+      : template;
   const resolvedPosition = position === 'auto' ? 'top-left' : position;
   const cleanTexts = texts.map((text) => text.trim()).filter(Boolean);
   const headline = cleanTexts[0] ?? '主标题预览';
@@ -238,9 +290,7 @@ export default function MvpPage() {
   const [textPanelOpacity, setTextPanelOpacity] = React.useState(82);
   const [aiTextRetry, setAiTextRetry] = React.useState(true);
   const [history, setHistory] = React.useState<MvpJobSnapshot[]>([]);
-  const [style, setStyle] = React.useState<
-    'clean-studio' | 'premium-color' | 'lifestyle' | 'promotion'
-  >('promotion');
+  const [style, setStyle] = React.useState<MvpStyleId>('smart-auto');
   const [angle, setAngle] = React.useState<
     'original' | 'slight-left' | 'slight-right' | 'top-down'
   >('original');
@@ -968,20 +1018,23 @@ export default function MvpPage() {
                         id="mvp-style"
                         className={fieldClassName}
                         value={style}
-                        onChange={(event) =>
-                          setStyle(
-                            event.currentTarget.value as
-                              | 'clean-studio'
-                              | 'premium-color'
-                              | 'lifestyle'
-                              | 'promotion'
-                          )
-                        }
+                        onChange={(event) => setStyle(event.currentTarget.value as MvpStyleId)}
                       >
-                        <option value="promotion">平台爆款</option>
-                        <option value="clean-studio">干净棚拍</option>
-                        <option value="lifestyle">生活场景</option>
-                        <option value="premium-color">高级质感</option>
+                        <option value="smart-auto">
+                          智能推荐
+                          {ocr.styleRecommendations[0]
+                            ? ` · ${ocr.styleRecommendations[0].label}`
+                            : ''}
+                        </option>
+                        {STYLE_GROUPS.map((group) => (
+                          <optgroup key={group.label} label={group.label}>
+                            {group.options.map((option) => (
+                              <option key={option.value} value={option.value}>
+                                {option.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
                       </select>
                     </div>
                     <div className="flex flex-col gap-s-2">
@@ -1009,6 +1062,45 @@ export default function MvpPage() {
                       </select>
                     </div>
                   </div>
+
+                  {ocr.styleRecommendations.length > 0 ? (
+                    <div className="rounded-std border border-accent/20 bg-accent-wash/40 p-s-3">
+                      <div className="mb-s-2 flex flex-wrap items-center gap-s-2">
+                        <span className="text-sm font-medium text-ink-primary">本地智能推荐</span>
+                        <Badge variant="secondary">{ocr.detectedCategory}</Badge>
+                        <span className="text-xs text-ink-muted">不额外调用 AI</span>
+                      </div>
+                      <div className="grid gap-s-2 sm:grid-cols-3">
+                        {ocr.styleRecommendations.map((recommendation, index) => (
+                          <button
+                            key={recommendation.style}
+                            type="button"
+                            className={cn(
+                              'rounded-input border px-s-3 py-s-2 text-left transition-colors',
+                              style === recommendation.style ||
+                                (style === 'smart-auto' && index === 0)
+                                ? 'border-accent bg-surface-01 shadow-sm'
+                                : 'border-border-subtle bg-surface-02 hover:border-border-strong'
+                            )}
+                            onClick={() => setStyle(recommendation.style)}
+                          >
+                            <span className="block text-sm font-medium text-ink-primary">
+                              {index === 0 ? '首选 · ' : ''}
+                              {recommendation.label}
+                            </span>
+                            <span className="mt-1 block text-[11px] leading-4 text-ink-muted">
+                              {recommendation.reason}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs leading-5 text-ink-muted">
+                      上传商品图后，本地会根据文案、明暗和色彩推荐 3
+                      个通用方向；也可以直接从全部风格中选择。
+                    </p>
+                  )}
 
                   <div className="flex flex-col gap-s-2">
                     <div className="flex items-center justify-between gap-s-3">

@@ -173,7 +173,7 @@ components:
           title: Resolution
           type: string
         style:
-          default: clean-studio
+          default: smart-auto
           title: Style
           type: string
         text_accent_color:
@@ -1590,6 +1590,10 @@ components:
           default: false
           title: Confirmed
           type: boolean
+        detected_category:
+          default: 通用商品
+          title: Detected Category
+          type: string
         status:
           enum:
             - pending
@@ -1598,6 +1602,11 @@ components:
             - unavailable
           title: Status
           type: string
+        style_recommendations:
+          items:
+            $ref: '#/components/schemas/MvpStyleRecommendationOut'
+          title: Style Recommendations
+          type: array
         texts:
           items:
             type: string
@@ -1699,6 +1708,23 @@ components:
       required:
         - texts
       title: MvpRerenderTextIn
+      type: object
+    MvpStyleRecommendationOut:
+      properties:
+        label:
+          title: Label
+          type: string
+        reason:
+          title: Reason
+          type: string
+        style:
+          title: Style
+          type: string
+      required:
+        - style
+        - label
+        - reason
+      title: MvpStyleRecommendationOut
       type: object
     OcrResponse:
       properties:
