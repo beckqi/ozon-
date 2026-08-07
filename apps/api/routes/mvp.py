@@ -87,7 +87,7 @@ class _MvpJob:
     text_rendered: bool = False
     auto_retry: bool = False
     retry_count: int = 0
-    text_mode: MvpTextMode = "template"
+    text_mode: MvpTextMode = "ai"
     text_template: TextTemplate = "auto"
     text_position: TextPosition = "auto"
     text_scale: int = 100
@@ -534,7 +534,7 @@ def _append_ocr_guard(
     texts: list[str],
     *,
     confirmed: bool = False,
-    text_mode: MvpTextMode = "template",
+    text_mode: MvpTextMode = "ai",
 ) -> str:
     if not texts:
         return prompt
@@ -1383,12 +1383,7 @@ async def create_mvp_generation(
     quality: Annotated[str, Form()] = "medium",
     count: Annotated[int, Form(ge=1, le=10)] = 1,
     auto_retry: Annotated[bool, Form()] = False,
-    text_mode: Annotated[str, Form()] = "template",
-    text_template: Annotated[str, Form()] = "auto",
-    text_position: Annotated[str, Form()] = "auto",
-    text_scale: Annotated[int, Form(ge=70, le=140)] = 100,
-    text_accent_color: Annotated[str, Form(max_length=7)] = "#e5483f",
-    text_panel_opacity: Annotated[int, Form(ge=0, le=100)] = 82,
+    text_mode: Annotated[str, Form()] = "ai",
     ai_text_retry: Annotated[bool, Form()] = True,
     ocr_texts_json: Annotated[str | None, Form(max_length=12_000)] = None,
 ) -> MvpJobOut:
@@ -1412,17 +1407,8 @@ async def create_mvp_generation(
     if not 1 <= clean_count <= 10:
         raise HTTPException(status_code=422, detail="count 必须在 1 到 10 之间")
     clean_text_mode = text_mode.strip()
-    if clean_text_mode not in {"template", "ai"}:
-        raise HTTPException(status_code=422, detail="不支持的文案排版模式")
-    clean_text_template = text_template.strip()
-    if clean_text_template not in {"auto", "bestseller", "minimal", "original"}:
-        raise HTTPException(status_code=422, detail="不支持的文案模板")
-    clean_text_position = text_position.strip()
-    if clean_text_position not in {"auto", "top-left", "top-center", "bottom-left"}:
-        raise HTTPException(status_code=422, detail="不支持的文案位置")
-    clean_accent_color = text_accent_color.strip().lower()
-    if re.fullmatch(r"#[0-9a-f]{6}", clean_accent_color) is None:
-        raise HTTPException(status_code=422, detail="主题色必须是 #RRGGBB 格式")
+    if clean_text_mode != "ai":
+        raise HTTPException(status_code=422, detail="当前版本只支持 AI 自由排版")
     confirmed_texts = _parse_confirmed_texts(ocr_texts_json)
 
     image_bytes = await image.read(_MAX_IMAGE_BYTES + 1)
@@ -1464,11 +1450,11 @@ async def create_mvp_generation(
         count=clean_count,
         auto_retry=auto_retry,
         text_mode=clean_text_mode,  # type: ignore[arg-type]
-        text_template=clean_text_template,  # type: ignore[arg-type]
-        text_position=clean_text_position,  # type: ignore[arg-type]
-        text_scale=text_scale,
-        text_accent_color=clean_accent_color,
-        text_panel_opacity=text_panel_opacity,
+        text_template="auto",
+        text_position="auto",
+        text_scale=100,
+        text_accent_color="#e5483f",
+        text_panel_opacity=82,
         ai_text_retry=ai_text_retry,
     )
     _JOBS[job_id] = job

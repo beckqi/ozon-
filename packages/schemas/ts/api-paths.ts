@@ -1424,35 +1424,10 @@ export interface components {
              */
             style: string;
             /**
-             * Text Accent Color
-             * @default #e5483f
-             */
-            text_accent_color: string;
-            /**
              * Text Mode
-             * @default template
+             * @default ai
              */
             text_mode: string;
-            /**
-             * Text Panel Opacity
-             * @default 82
-             */
-            text_panel_opacity: number;
-            /**
-             * Text Position
-             * @default auto
-             */
-            text_position: string;
-            /**
-             * Text Scale
-             * @default 100
-             */
-            text_scale: number;
-            /**
-             * Text Template
-             * @default auto
-             */
-            text_template: string;
         };
         /** ComplianceOut */
         ComplianceOut: {

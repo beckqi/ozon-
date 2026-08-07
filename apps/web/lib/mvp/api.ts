@@ -46,12 +46,6 @@ export interface MvpGenerateInput {
   quality?: 'low' | 'medium' | 'high';
   count: number;
   autoRetry?: boolean;
-  textMode: MvpTextMode;
-  textTemplate: MvpTextTemplate;
-  textPosition: MvpTextPosition;
-  textScale: number;
-  textAccentColor: string;
-  textPanelOpacity: number;
   aiTextRetry: boolean;
   ocrTexts?: string[];
 }
@@ -306,15 +300,7 @@ export async function createMvpJob(
   form.append('quality', input.quality ?? 'medium');
   form.append('count', String(Math.max(1, Math.min(10, Math.round(input.count)))));
   form.append('auto_retry', input.autoRetry ? 'true' : 'false');
-  form.append('text_mode', input.textMode);
-  form.append('text_template', input.textTemplate);
-  form.append('text_position', input.textPosition);
-  form.append('text_scale', String(Math.max(70, Math.min(140, Math.round(input.textScale)))));
-  form.append('text_accent_color', input.textAccentColor);
-  form.append(
-    'text_panel_opacity',
-    String(Math.max(0, Math.min(100, Math.round(input.textPanelOpacity))))
-  );
+  form.append('text_mode', 'ai');
   form.append('ai_text_retry', input.aiTextRetry ? 'true' : 'false');
   if (input.ocrTexts !== undefined) {
     form.append('ocr_texts_json', JSON.stringify(input.ocrTexts));

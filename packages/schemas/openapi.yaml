@@ -176,34 +176,9 @@ components:
           default: smart-auto
           title: Style
           type: string
-        text_accent_color:
-          default: '#e5483f'
-          maxLength: 7
-          title: Text Accent Color
-          type: string
         text_mode:
-          default: template
+          default: ai
           title: Text Mode
-          type: string
-        text_panel_opacity:
-          default: 82
-          maximum: 100
-          minimum: 0
-          title: Text Panel Opacity
-          type: integer
-        text_position:
-          default: auto
-          title: Text Position
-          type: string
-        text_scale:
-          default: 100
-          maximum: 140
-          minimum: 70
-          title: Text Scale
-          type: integer
-        text_template:
-          default: auto
-          title: Text Template
           type: string
       required:
         - image

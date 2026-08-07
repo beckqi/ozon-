@@ -174,10 +174,11 @@ class MvpRouteTest(unittest.TestCase):
 
         self.assertTrue(terminal["ocr"]["confirmed"])
         self.assertEqual(terminal["ocr"]["texts"], confirmed)
-        self.assertTrue(terminal["text_rendered"])
+        self.assertFalse(terminal["text_rendered"])
+        self.assertEqual(terminal["text_mode"], "ai")
         self.assertIn("用户修改后的卖点", run.call_args.kwargs["prompt"])
         self.assertIn("规格 2 件装", run.call_args.kwargs["prompt"])
-        self.assertIn("不要绘制任何可见文字", run.call_args.kwargs["prompt"])
+        self.assertIn("只能绘制上述文字", run.call_args.kwargs["prompt"])
 
     def test_generates_up_to_ten_separate_results(self) -> None:
         key = "sk-linkai-test-secret-multiple"
@@ -299,51 +300,15 @@ class MvpRouteTest(unittest.TestCase):
         self.assertEqual(terminal["quality_scores"][0]["text_accuracy"], 100)
         self.assertIn("上一次 OCR 未完全匹配", run.call_args.kwargs["prompt"])
 
-    def test_template_result_can_be_rerendered_without_generation_call(self) -> None:
-        with patch.object(mvp_route, "_generate_linkai_sync", return_value=_png_bytes()):
-            response = self.client.post(
-                "/api/mvp/generate",
-                files={"image": ("product.png", _png_bytes(), "image/png")},
-                data={
-                    "api_key": "sk-valid-enough-key",
-                    "ocr_texts_json": json.dumps(["初始标题", "初始规格"]),
-                },
-            )
-            terminal = self._wait_for_terminal(response.json()["job_id"])
+    def test_rejects_template_mode_for_new_generations(self) -> None:
+        response = self.client.post(
+            "/api/mvp/generate",
+            files={"image": ("product.png", _png_bytes(), "image/png")},
+            data={"api_key": "sk-valid-enough-key", "text_mode": "template"},
+        )
 
-        self.assertTrue(terminal["can_rerender_text"])
-        with (
-            patch.object(
-                mvp_route,
-                "render_confirmed_texts",
-                return_value=_png_bytes((20, 180, 120)),
-            ) as render,
-            patch.object(
-                mvp_route,
-                "_detect_texts_safely",
-                return_value=("ready", ["新标题", "新规格"]),
-            ),
-        ):
-            rerendered = self.client.post(
-                f"/api/mvp/jobs/{terminal['job_id']}/rerender-text",
-                json={
-                    "texts": ["新标题", "新规格"],
-                    "template": "bestseller",
-                    "position": "top-left",
-                    "scale": 112,
-                    "accent_color": "#ff4d35",
-                    "panel_opacity": 76,
-                },
-            )
-
-        self.assertEqual(rerendered.status_code, 200)
-        body = rerendered.json()
-        self.assertEqual(body["text_template"], "bestseller")
-        self.assertEqual(body["text_scale"], 112)
-        self.assertEqual(body["ocr"]["texts"], ["新标题", "新规格"])
-        options = render.call_args.kwargs["options"]
-        self.assertEqual(options.accent_color, "#ff4d35")
-        self.assertEqual(options.panel_opacity, 76)
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"], "当前版本只支持 AI 自由排版")
 
     def test_completed_job_survives_memory_reset_and_downloads_archive(self) -> None:
         key = "sk-history-test-secret"
