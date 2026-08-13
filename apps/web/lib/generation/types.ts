@@ -46,6 +46,7 @@ export type GenerationJobStatus =
   | 'planned'
   | 'queued'
   | 'running'
+  | 'paused'
   | 'stopping'
   | 'stopped'
   | 'succeeded'
@@ -104,6 +105,7 @@ export interface GenerationJobSnapshot {
   updated_at?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
+  archive_url?: string | null;
 }
 
 export interface GenerationPlanRequest {

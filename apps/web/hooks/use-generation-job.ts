@@ -142,6 +142,7 @@ function normalizeJobStatus(value: unknown): GenerationJobStatus {
     value === 'planned' ||
     value === 'queued' ||
     value === 'running' ||
+    value === 'paused' ||
     value === 'stopping' ||
     value === 'stopped' ||
     value === 'succeeded' ||
@@ -258,6 +259,7 @@ function normalizeGenerationJob(raw: unknown, fallbackJobId?: string): Generatio
     updated_at: asString(job.updated_at),
     started_at: asString(job.started_at),
     finished_at: asString(job.finished_at),
+    archive_url: asString(job.archive_url),
   };
 }
 
@@ -266,7 +268,7 @@ function jobPhaseFromStatus(status: GenerationJobStatus): GenerationJobPhase {
   if (status === 'stopping') return 'stopping';
   if (status === 'stopped' || status === 'interrupted' || status === 'partial') return 'stopped';
   if (status === 'failed' || status === 'needs_review') return 'error';
-  if (status === 'running' || status === 'queued' || status === 'planned') return 'running';
+  if (status === 'running' || status === 'paused' || status === 'queued' || status === 'planned') return 'running';
   return 'idle';
 }
 

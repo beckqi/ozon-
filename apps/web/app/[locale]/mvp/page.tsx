@@ -5,8 +5,6 @@ import {
   Check,
   CheckCircle2,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   ImagePlus,
   LoaderCircle,
@@ -17,6 +15,7 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
+import Link from 'next/link';
 import * as React from 'react';
 
 import { Sidebar } from '@/components/shell/sidebar';
@@ -26,6 +25,7 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useMvpGeneration } from '@/hooks/use-mvp-generation';
 import { useMvpOcr } from '@/hooks/use-mvp-ocr';
+import { readApiCredentials } from '@/lib/api-credentials';
 import {
   type MvpJobSnapshot,
   type MvpJobStage,
@@ -37,7 +37,6 @@ import { cn } from '@/lib/utils';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const ACCEPTED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const API_KEY_STORAGE_KEY = 'viskit:mvp:lingke-api-key';
 
 const STYLE_GROUPS: ReadonlyArray<{
   label: string;
@@ -154,9 +153,6 @@ export default function MvpPage() {
   const [image, setImage] = React.useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
   const [apiKey, setApiKey] = React.useState('');
-  const [showApiKey, setShowApiKey] = React.useState(false);
-  const [rememberApiKey, setRememberApiKey] = React.useState(true);
-  const [storedKeyLoaded, setStoredKeyLoaded] = React.useState(false);
   const [count, setCount] = React.useState(1);
   const [autoRetry, setAutoRetry] = React.useState(false);
   const [aiTextRetry, setAiTextRetry] = React.useState(true);
@@ -173,19 +169,11 @@ export default function MvpPage() {
   const ocr = useMvpOcr();
 
   React.useEffect(() => {
-    const stored = window.localStorage.getItem(API_KEY_STORAGE_KEY);
-    if (stored) setApiKey(stored);
-    setStoredKeyLoaded(true);
+    const syncApiKey = () => setApiKey(readApiCredentials().lingkeApiKey);
+    syncApiKey();
+    window.addEventListener('focus', syncApiKey);
+    return () => window.removeEventListener('focus', syncApiKey);
   }, []);
-
-  React.useEffect(() => {
-    if (!storedKeyLoaded) return;
-    if (rememberApiKey && apiKey.trim()) {
-      window.localStorage.setItem(API_KEY_STORAGE_KEY, apiKey.trim());
-    } else {
-      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
-    }
-  }, [apiKey, rememberApiKey, storedKeyLoaded]);
 
   React.useEffect(() => {
     if (!image) {
@@ -297,13 +285,26 @@ export default function MvpPage() {
     setFileError(null);
   }, [generation.reset, ocr.reset]);
 
-  const clearSavedApiKey = React.useCallback(() => {
-    window.localStorage.removeItem(API_KEY_STORAGE_KEY);
-    setApiKey('');
-    setShowApiKey(false);
-  }, []);
-
   const outputUrls = generation.snapshot?.output_urls ?? [];
+
+  const downloadImage = React.useCallback(async (url: string, filename: string) => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`下载失败: ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      // 跨域 fetch 失败时回退到直接打开链接
+      window.open(url, '_blank');
+    }
+  }, []);
 
   return (
     <div className="grid h-screen grid-cols-[240px_1fr] grid-rows-[64px_1fr] overflow-hidden bg-ink-base">
@@ -441,54 +442,17 @@ export default function MvpPage() {
                     </p>
                   ) : null}
 
-                  <div className="flex flex-col gap-s-2">
-                    <label htmlFor="mvp-api-key" className="text-sm font-medium text-ink-secondary">
-                      灵客 AI API Key
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="mvp-api-key"
-                        type={showApiKey ? 'text' : 'password'}
-                        value={apiKey}
-                        autoComplete="off"
-                        spellCheck={false}
-                        placeholder="sk-..."
-                        className={cn(fieldClassName, 'pr-11 font-mono')}
-                        onChange={(event) => setApiKey(event.currentTarget.value)}
-                      />
-                      <button
-                        type="button"
-                        aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
-                        className="absolute inset-y-0 right-0 flex w-10 items-center justify-center text-ink-muted hover:text-ink-primary"
-                        onClick={() => setShowApiKey((value) => !value)}
-                      >
-                        {showApiKey ? (
-                          <EyeOff aria-hidden="true" className="h-4 w-4" />
-                        ) : (
-                          <Eye aria-hidden="true" className="h-4 w-4" />
-                        )}
-                      </button>
+                  <div className="rounded-input border border-border-subtle bg-surface-02 p-s-3 text-sm">
+                    <div className="flex items-center justify-between gap-s-3">
+                      <span className="font-medium text-ink-secondary">灵客 API</span>
+                      <Link href="/settings" className="text-xs text-accent hover:underline">
+                        前往设置
+                      </Link>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-s-2 text-xs">
-                      <label className="flex cursor-pointer items-center gap-s-2 text-ink-secondary">
-                        <input
-                          type="checkbox"
-                          checked={rememberApiKey}
-                          className="h-4 w-4 accent-[var(--accent)]"
-                          onChange={(event) => setRememberApiKey(event.currentTarget.checked)}
-                        />
-                        保存到此浏览器
-                      </label>
-                      <button
-                        type="button"
-                        className="text-ink-muted underline-offset-4 hover:text-danger hover:underline"
-                        onClick={clearSavedApiKey}
-                      >
-                        清除本机 Key
-                      </button>
-                    </div>
-                    <p className="text-xs leading-5 text-ink-muted">
-                      勾选后仅保存在当前浏览器；生成时才发送给本机后端，不写入项目数据库。
+                    <p className="mt-s-1 text-xs leading-5 text-ink-muted">
+                      {apiKey.trim()
+                        ? '已从设置读取灵客 API Key。'
+                        : '请先在设置中填写灵客 API Key。'}
                     </p>
                   </div>
                 </CardContent>
@@ -986,14 +950,14 @@ export default function MvpPage() {
                       <div className="flex shrink-0 items-center gap-s-2">
                         <Badge variant="secondary">已生成 {outputUrls.length} 张</Badge>
                         {generation.snapshot?.archive_url ? (
-                          <a
-                            href={generation.snapshot.archive_url}
-                            download
+                          <button
+                            type="button"
+                            onClick={() => downloadImage(generation.snapshot!.archive_url!, 'lingke-results.zip')}
                             className={buttonVariants({ variant: 'outline', size: 'sm' })}
                           >
                             <Download aria-hidden="true" className="h-3.5 w-3.5" />
                             打包下载
-                          </a>
+                          </button>
                         ) : null}
                       </div>
                     ) : null}
@@ -1047,9 +1011,9 @@ export default function MvpPage() {
                                     </Badge>
                                   ) : null}
                                 </span>
-                                <a
-                                  href={url}
-                                  download={`lingke-result-${index + 1}.png`}
+                                <button
+                                  type="button"
+                                  onClick={() => downloadImage(url, `lingke-result-${index + 1}.png`)}
                                   aria-label={`下载结果 ${index + 1}`}
                                   className={cn(
                                     buttonVariants({ variant: 'ghost', size: 'sm' }),
@@ -1058,7 +1022,7 @@ export default function MvpPage() {
                                 >
                                   <Download aria-hidden="true" className="h-3.5 w-3.5" />
                                   下载
-                                </a>
+                                </button>
                               </figcaption>
                               <div className="flex aspect-square items-center justify-center p-s-2">
                                 <img

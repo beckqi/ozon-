@@ -1,12 +1,13 @@
 'use client';
 
-import { AlertCircle, CheckCircle2, Clock3, Download, ExternalLink, Loader2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock3, Download, ExternalLink, Loader2, Pause, Play, RotateCcw } from 'lucide-react';
 import { useTranslations } from 'next-intl';
 import Link from 'next/link';
 import * as React from 'react';
 
 import { Badge } from '@/components/ui/badge';
 import { resolveApiImageSrc } from '@/lib/api/images';
+import { readApiCredentials } from '@/lib/api-credentials';
 import type {
   GenerationJobSnapshot,
   GenerationJobStatus,
@@ -19,7 +20,7 @@ type SupportedLocale = 'zh' | 'en';
 
 export function isGenerationJobActive(status: GenerationJobStatus): boolean {
   return (
-    status === 'planned' || status === 'queued' || status === 'running' || status === 'stopping'
+    status === 'planned' || status === 'queued' || status === 'running' || status === 'paused' || status === 'stopping'
   );
 }
 
@@ -140,6 +141,7 @@ export function GenerationTaskRecordCard({
       queued: t('status.queued'),
       pending: t('status.pending'),
       running: t('status.running'),
+      paused: locale === 'zh' ? '已暂停' : 'Paused',
       stopping: t('status.stopping'),
       stopped: t('status.stopped'),
       cancelled: t('status.cancelled'),
@@ -151,7 +153,7 @@ export function GenerationTaskRecordCard({
       needs_review: t('status.needs_review'),
       interrupted: t('status.interrupted'),
     }),
-    [t]
+    [locale, t]
   );
   const outputs = React.useMemo(
     () => [...job.outputs].sort((a, b) => a.sort_order - b.sort_order),
@@ -172,6 +174,61 @@ export function GenerationTaskRecordCard({
   const recoverHref = `${localePrefix(locale)}/new-kit?recover_job_id=${encodeURIComponent(
     job.job_id
   )}`;
+  const isCompatJob = typeof job.planner_payload.task_type === 'string';
+  const archiveHref = job.archive_url ? resolveApiImageSrc(job.archive_url) : null;
+  const [controlBusy, setControlBusy] = React.useState(false);
+  const [controlError, setControlError] = React.useState<string | null>(null);
+  async function control(action: 'pause' | 'resume') {
+    const endpoint = resolveApiImageSrc(
+      `/api/generation/jobs/${encodeURIComponent(job.job_id)}/${action}`
+    );
+    if (!endpoint) return;
+    setControlBusy(true);
+    setControlError(null);
+    try {
+      const response = await fetch(endpoint, { method: 'POST' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      window.location.reload();
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setControlBusy(false);
+    }
+  }
+  async function retryFailed() {
+    const credentials = readApiCredentials();
+    const taskType = String(job.planner_payload.task_type ?? '');
+    const needsMimo = taskType.endsWith('_set');
+    if (!credentials.lingkeApiKey.trim() || (needsMimo && !credentials.mimoApiKey.trim())) {
+      setControlError(
+        locale === 'zh'
+          ? '缺少生成所需的 API Key，请先前往设置补全。'
+          : 'Required API keys are missing. Add them in Settings first.'
+      );
+      return;
+    }
+    const endpoint = resolveApiImageSrc(
+      `/api/generation/jobs/${encodeURIComponent(job.job_id)}/retry-failed`
+    );
+    if (!endpoint) return;
+    const form = new FormData();
+    form.append('api_key', credentials.lingkeApiKey.trim());
+    if (needsMimo) form.append('mimo_api_key', credentials.mimoApiKey.trim());
+    setControlBusy(true);
+    setControlError(null);
+    try {
+      const response = await fetch(endpoint, { method: 'POST', body: form });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+        throw new Error(payload?.detail || `HTTP ${response.status}`);
+      }
+      window.location.reload();
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setControlBusy(false);
+    }
+  }
 
   return (
     <article
@@ -238,6 +295,45 @@ export function GenerationTaskRecordCard({
       {job.error_message ? (
         <p className="mt-s-3 rounded-input border border-danger/30 bg-danger/10 px-s-3 py-s-2 text-xs text-danger">
           {job.error_message}
+        </p>
+      ) : null}
+
+      {(archiveHref || (isCompatJob && (failedCount > 0 || ['queued', 'running', 'paused'].includes(job.status)))) ? (
+        <div className="mt-s-3 flex flex-wrap gap-s-2">
+          {archiveHref ? (
+            <a className="inline-flex h-8 items-center gap-s-1 rounded-input border border-border-subtle px-s-3 text-xs text-ink-secondary hover:border-accent hover:text-accent" href={archiveHref} download>
+              <Download className="h-3 w-3" aria-hidden="true" />
+              {locale === 'zh' ? '下载已成功项 ZIP' : 'Download successful ZIP'}
+            </a>
+          ) : null}
+          {isCompatJob && (job.status === 'queued' || job.status === 'running') ? (
+            <button className="inline-flex h-8 items-center gap-s-1 rounded-input border border-border-subtle px-s-3 text-xs text-ink-secondary" type="button" disabled={controlBusy} onClick={() => void control('pause')}>
+              <Pause className="h-3 w-3" aria-hidden="true" />
+              {locale === 'zh' ? '暂停' : 'Pause'}
+            </button>
+          ) : null}
+          {isCompatJob && job.status === 'paused' ? (
+            <button className="inline-flex h-8 items-center gap-s-1 rounded-input border border-border-subtle px-s-3 text-xs text-ink-secondary" type="button" disabled={controlBusy} onClick={() => void control('resume')}>
+              <Play className="h-3 w-3" aria-hidden="true" />
+              {locale === 'zh' ? '继续' : 'Resume'}
+            </button>
+          ) : null}
+          {isCompatJob && failedCount > 0 && !isGenerationJobActive(job.status) ? (
+            <button className="inline-flex h-8 items-center gap-s-1 rounded-input border border-border-subtle px-s-3 text-xs text-ink-secondary hover:border-accent hover:text-accent" type="button" disabled={controlBusy} onClick={() => void retryFailed()}>
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              {locale === 'zh' ? '重试失败项' : 'Retry failed'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {controlError ? (
+        <p className="mt-s-2 text-xs text-danger">
+          {controlError}{' '}
+          {controlError.includes('API Key') || controlError.includes('API keys') ? (
+            <Link className="underline" href={`${localePrefix(locale)}/settings`}>
+              {locale === 'zh' ? '前往设置' : 'Open Settings'}
+            </Link>
+          ) : null}
         </p>
       ) : null}
 

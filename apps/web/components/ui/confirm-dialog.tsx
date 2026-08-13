@@ -19,10 +19,12 @@ export interface ConfirmDialogProps {
   description: string;
   cancelLabel: string;
   confirmLabel: string;
+  confirmDisabled?: boolean;
   pending?: boolean;
   destructive?: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
+  children?: React.ReactNode;
 }
 
 export function ConfirmDialog({
@@ -31,10 +33,12 @@ export function ConfirmDialog({
   description,
   cancelLabel,
   confirmLabel,
+  confirmDisabled = false,
   pending = false,
   destructive = true,
   onOpenChange,
   onConfirm,
+  children,
 }: ConfirmDialogProps) {
   return (
     <Dialog
@@ -65,11 +69,12 @@ export function ConfirmDialog({
             </span>
           </div>
         </DialogHeader>
+        {children}
         <div className="flex flex-col-reverse flex-wrap gap-s-2 border-border-subtle border-t pt-s-4 sm:flex-row sm:justify-end">
           <Button
             type="button"
             variant="secondary"
-            disabled={pending}
+            disabled={pending || confirmDisabled}
             onClick={() => onOpenChange(false)}
             className="min-w-0"
           >

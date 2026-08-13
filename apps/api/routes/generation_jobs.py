@@ -9,12 +9,13 @@ import os
 import re
 import threading
 import uuid
+import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
@@ -44,6 +45,7 @@ JobStatus = Literal[
     "failed",
     "partial",
     "interrupted",
+    "paused",
 ]
 OutputStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 OutputKind = Literal[
@@ -68,6 +70,7 @@ _ALL_JOB_STATUSES = {
     "failed",
     "partial",
     "interrupted",
+    "paused",
 }
 _TERMINAL_JOB_STATUSES = {"stopped", "succeeded", "failed", "partial", "interrupted"}
 _SAFE_OUTPUT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
@@ -235,6 +238,7 @@ class GenerationJobOut(BaseModel):
     finished_at: str | None
     error_message: str | None
     outputs: list[GenerationOutputOut]
+    archive_url: str | None = None
 
 
 class GenerationJobListResponse(BaseModel):
@@ -369,6 +373,11 @@ def _job_out_from_rows(job: Any, outputs: list[Any]) -> GenerationJobOut:
             )
             for row in outputs
         ],
+        archive_url=(
+            f"/api/generation/jobs/{job.id}/archive"
+            if any(str(row.status) == "succeeded" for row in outputs)
+            else None
+        ),
     )
 
 
@@ -384,6 +393,172 @@ def _job_response(session: Session, job_id: str) -> GenerationJobOut:
         {"job_id": job_id},
     ).all()
     return _job_out_from_rows(job, list(outputs))
+
+
+def _read_manifest(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _compat_output(
+    *,
+    job_id: str,
+    output_id: str,
+    title: str,
+    kind: str,
+    status: str,
+    image_url: str | None,
+    error: str | None,
+    sort_order: int,
+    aspect_ratio: str | None = None,
+) -> GenerationOutputOut:
+    return GenerationOutputOut(
+        id=output_id,
+        output_key=output_id,
+        output_kind=kind,
+        template_ref=f"compat:{kind}",
+        template_name=title,
+        aspect_ratio=aspect_ratio,
+        width=1024,
+        height=1024,
+        prompt="",
+        status=status,
+        destination_type="asset",
+        marketing_kit_id=None,
+        slot_id=None,
+        asset_id=None,
+        image_id=f"job-output:{job_id}:{output_id}",
+        image_url=image_url,
+        error_message=error,
+        sort_order=sort_order,
+    )
+
+
+def _compat_mvp_job(manifest: Path, data: dict[str, Any]) -> GenerationJobOut | None:
+    job_id = str(data.get("job_id", ""))
+    if not re.fullmatch(r"mvp_[0-9a-f]{32}", job_id):
+        return None
+    files = data.get("output_files")
+    output_files = files if isinstance(files, list) else []
+    count = max(1, int(data.get("count", 1)))
+    raw_status = str(data.get("status", "failed"))
+    outputs: list[GenerationOutputOut] = []
+    for index in range(count):
+        succeeded = index < len(output_files) and (manifest.parent / Path(str(output_files[index])).name).is_file()
+        if succeeded:
+            status = "succeeded"
+        elif raw_status in {"failed", "partial"}:
+            status = "failed"
+        else:
+            status = "queued"
+        outputs.append(
+            _compat_output(
+                job_id=job_id,
+                output_id=f"image-{index + 1}",
+                title=f"单张洗图 {index + 1}",
+                kind="product_main",
+                status=status,
+                image_url=(f"/api/mvp/jobs/{job_id}/outputs/{index + 1}" if succeeded else None),
+                error=(str(data.get("error_message")) if status == "failed" and data.get("error_message") else None),
+                sort_order=index,
+                aspect_ratio="1:1",
+            )
+        )
+    status: JobStatus
+    if raw_status == "succeeded":
+        status = "succeeded"
+    elif raw_status == "failed" and output_files:
+        status = "partial"
+    elif raw_status in _ALL_JOB_STATUSES:
+        status = _as_job_status(raw_status)
+    else:
+        status = "failed"
+    created = str(data.get("created_at") or "") or None
+    return GenerationJobOut(
+        id=job_id,
+        client_job_id=None,
+        status=status,
+        cancel_requested=False,
+        source_image_ref=f"compat:{job_id}",
+        user_prompt=str(data.get("prompt", "")),
+        locale="zh",
+        marketing_kit_id=None,
+        planner_payload={"task_type": "mvp", "progress": data.get("progress", 0)},
+        created_at=created,
+        updated_at=created,
+        started_at=None,
+        finished_at=created if status in _TERMINAL_JOB_STATUSES else None,
+        error_message=str(data.get("error_message")) if data.get("error_message") else None,
+        outputs=outputs,
+        archive_url=f"/api/mvp/jobs/{job_id}/archive" if output_files else None,
+    )
+
+
+def _compat_set_job(manifest: Path, data: dict[str, Any]) -> GenerationJobOut | None:
+    job_id = str(data.get("job_id", ""))
+    if not re.fullmatch(r"set_[0-9a-f]{32}", job_id):
+        return None
+    mode = str(data.get("mode", "main"))
+    raw_outputs = data.get("outputs")
+    items = raw_outputs if isinstance(raw_outputs, list) else []
+    outputs: list[GenerationOutputOut] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        output_id = str(spec.get("id") or f"image-{index + 1}")
+        saved = item.get("path")
+        succeeded = bool(saved) and (manifest.parent / "outputs" / Path(str(saved)).name).is_file()
+        outputs.append(
+            _compat_output(
+                job_id=job_id,
+                output_id=output_id,
+                title=str(spec.get("title") or output_id),
+                kind="hero" if mode == "main" else "detail",
+                status="succeeded" if succeeded else str(item.get("status", "queued")),
+                image_url=(f"/api/set-generation/jobs/{job_id}/outputs/{output_id}" if succeeded else None),
+                error=str(item.get("error")) if item.get("error") else None,
+                sort_order=index,
+                aspect_ratio=str(spec.get("aspect_ratio")) if spec.get("aspect_ratio") else None,
+            )
+        )
+    raw_status = str(data.get("status", "failed"))
+    status = _as_job_status(raw_status) if raw_status in _ALL_JOB_STATUSES else "failed"
+    created = str(data.get("created_at") or "") or None
+    return GenerationJobOut(
+        id=job_id,
+        client_job_id=None,
+        status=status,
+        cancel_requested=False,
+        source_image_ref=f"compat:{job_id}",
+        user_prompt="主图套图" if mode == "main" else "详情页套图",
+        locale="zh",
+        marketing_kit_id=None,
+        planner_payload={"task_type": f"{mode}_set", "progress": data.get("progress", 0)},
+        created_at=created,
+        updated_at=created,
+        started_at=None,
+        finished_at=created if status in _TERMINAL_JOB_STATUSES else None,
+        error_message=str(data.get("error")) if data.get("error") else None,
+        outputs=outputs,
+        archive_url=(f"/api/set-generation/jobs/{job_id}/archive" if any(o.status == "succeeded" for o in outputs) else None),
+    )
+
+
+def _compat_jobs() -> list[GenerationJobOut]:
+    root = imagegen_output_dir()
+    jobs: list[GenerationJobOut] = []
+    for directory, converter in ((root / "mvp", _compat_mvp_job), (root / "sets", _compat_set_job)):
+        if not directory.is_dir():
+            continue
+        for manifest in directory.glob("*/job.json"):
+            data = _read_manifest(manifest)
+            if data is not None and (job := converter(manifest, data)) is not None:
+                jobs.append(job)
+    return jobs
 
 
 def _created_response_for_existing_client_job(
@@ -416,21 +591,13 @@ def list_generation_jobs(
     status: Annotated[JobStatus | None, Query()] = None,
 ) -> GenerationJobListResponse:
     """Return recent durable generation jobs as queue/history records."""
-    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    params: dict[str, Any] = {}
     where = ""
     if status is not None:
         where = " WHERE status = :status"
         params["status"] = status
 
-    rows = session.execute(
-        text(f"{_JOB_SELECT}{where} ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset"),
-        params,
-    ).all()
-    count_params = {key: value for key, value in params.items() if key not in {"limit", "offset"}}
-    total = session.execute(
-        text(f"SELECT COUNT(*) FROM generation_jobs{where}"),
-        count_params,
-    ).scalar_one()
+    rows = session.execute(text(f"{_JOB_SELECT}{where}"), params).all()
     job_ids = [str(row.id) for row in rows]
     outputs_by_job_id: dict[str, list[Any]] = {job_id: [] for job_id in job_ids}
     if job_ids:
@@ -443,9 +610,13 @@ def list_generation_jobs(
         ).all()
         for output in output_rows:
             outputs_by_job_id.setdefault(str(output.job_id), []).append(output)
+    jobs = [_job_out_from_rows(row, outputs_by_job_id.get(str(row.id), [])) for row in rows]
+    jobs.extend(job for job in _compat_jobs() if status is None or job.status == status)
+    jobs.sort(key=lambda job: (job.created_at or "", job.id), reverse=True)
+    total = len(jobs)
     return GenerationJobListResponse(
-        jobs=[_job_out_from_rows(row, outputs_by_job_id.get(str(row.id), [])) for row in rows],
-        total=int(total),
+        jobs=jobs[offset : offset + limit],
+        total=total,
         limit=limit,
         offset=offset,
     )
@@ -546,7 +717,119 @@ def get_generation_job(
     job_id: str,
     session: Annotated[Session, Depends(get_session)],
 ) -> GenerationJobOut:
-    return _job_response(session, job_id)
+    try:
+        return _job_response(session, job_id)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+    job = next((item for item in _compat_jobs() if item.id == job_id), None)
+    if job is None:
+        raise HTTPException(status_code=404, detail="generation job not found")
+    return job
+
+
+@router.post("/{job_id}/pause", response_model=GenerationJobOut)
+def pause_compatible_generation_job(job_id: str) -> GenerationJobOut:
+    if job_id.startswith("mvp_"):
+        from apps.api.routes.mvp import pause_mvp_job
+
+        pause_mvp_job(job_id)
+    elif job_id.startswith("set_"):
+        from apps.api.routes.set_generation import pause_set_job
+
+        pause_set_job(job_id)
+    else:
+        raise HTTPException(status_code=409, detail="this job type does not support pause")
+    return next(job for job in _compat_jobs() if job.id == job_id)
+
+
+@router.post("/{job_id}/resume", response_model=GenerationJobOut)
+def resume_compatible_generation_job(job_id: str) -> GenerationJobOut:
+    if job_id.startswith("mvp_"):
+        from apps.api.routes.mvp import resume_mvp_job
+
+        resume_mvp_job(job_id)
+    elif job_id.startswith("set_"):
+        from apps.api.routes.set_generation import resume_set_job
+
+        resume_set_job(job_id)
+    else:
+        raise HTTPException(status_code=409, detail="this job type does not support resume")
+    return next(job for job in _compat_jobs() if job.id == job_id)
+
+
+@router.post("/{job_id}/retry-failed", response_model=GenerationJobOut, status_code=202)
+async def retry_failed_compatible_generation_job(
+    job_id: str,
+    api_key: Annotated[str, Form(description="LingkeAI API Key")],
+    mimo_api_key: Annotated[str, Form(description="MiMo API Key")] = "",
+) -> GenerationJobOut:
+    if job_id.startswith("mvp_"):
+        from apps.api.routes.mvp import retry_failed_mvp_outputs
+
+        await retry_failed_mvp_outputs(job_id, api_key)
+    elif job_id.startswith("set_"):
+        from apps.api.routes.set_generation import retry_failed_set_outputs
+
+        await retry_failed_set_outputs(job_id, api_key, mimo_api_key)
+    else:
+        raise HTTPException(status_code=409, detail="this job type does not support retry")
+    job = next((item for item in _compat_jobs() if item.id == job_id), None)
+    if job is None:
+        raise HTTPException(status_code=404, detail="generation job not found")
+    return job
+
+
+@router.get("/{job_id}/archive")
+def download_compatible_generation_archive(
+    job_id: str,
+    session: Annotated[Session, Depends(get_session)],
+) -> Response:
+    job = next((item for item in _compat_jobs() if item.id == job_id), None)
+    if job is not None:
+        if job.archive_url is None:
+            raise HTTPException(status_code=404, detail="no successful outputs are available")
+        return RedirectResponse(job.archive_url, status_code=307)
+
+    native_job = _job_response(session, job_id)
+    rows = session.execute(
+        text(f"{_OUTPUT_SELECT} WHERE job_id = :job_id ORDER BY sort_order ASC, id ASC"),
+        {"job_id": job_id},
+    ).all()
+    successful: list[tuple[Any, Path]] = []
+    failed: list[dict[str, str]] = []
+    for row in rows:
+        path = _existing_output_png_path(row, job_id)
+        if str(row.status) == "succeeded" and path is not None:
+            successful.append((row, path))
+        elif str(row.status) in {"failed", "cancelled"}:
+            failed.append(
+                {
+                    "id": str(row.id),
+                    "output_key": str(row.output_key),
+                    "status": str(row.status),
+                    "error": str(row.error_message or ""),
+                }
+            )
+    if not successful:
+        raise HTTPException(status_code=404, detail="no successful outputs are available")
+    archive_path = imagegen_output_dir() / "jobs" / job_id / f"{job_id}-results.zip"
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for index, (row, path) in enumerate(successful, start=1):
+            archive.write(path, arcname=f"{index:02d}-{row.output_key}.png")
+        archive.writestr(
+            "failed-items.json", json.dumps(failed, ensure_ascii=False, indent=2)
+        )
+        archive.writestr(
+            "job.json", native_job.model_dump_json(indent=2, exclude={"outputs"})
+        )
+    return FileResponse(
+        archive_path,
+        media_type="application/zip",
+        filename=f"{job_id}-results.zip",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/{job_id}/start", response_model=GenerationJobStartResponse)

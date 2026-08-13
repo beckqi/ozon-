@@ -11,6 +11,7 @@ import { Sidebar } from '@/components/shell/sidebar';
 import { Topbar } from '@/components/shell/topbar';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { type Settings, useSettings, useSettingsSave } from '@/hooks/use-settings';
+import { readApiCredentials, saveApiCredentials } from '@/lib/api-credentials';
 import { applyBrandAccent } from '@/lib/brand-theme';
 
 const FIELD_LABEL_CLS = 'flex flex-col gap-s-1 text-xs text-ink-muted';
@@ -68,6 +69,8 @@ export default function SettingsPage() {
   const [toast, setToast] = React.useState<{ kind: 'success' | 'error'; text: string } | null>(
     null
   );
+  const [apiCredentials, setApiCredentials] = React.useState({ lingkeApiKey: '', mimoApiKey: '' });
+  const [credentialsLoaded, setCredentialsLoaded] = React.useState(false);
 
   // Seed form + baseline whenever the upstream query lands.
   React.useEffect(() => {
@@ -77,6 +80,15 @@ export default function SettingsPage() {
       setBaseline(next);
     }
   }, [query.data]);
+
+  React.useEffect(() => {
+    setApiCredentials(readApiCredentials());
+    setCredentialsLoaded(true);
+  }, []);
+
+  React.useEffect(() => {
+    if (credentialsLoaded) saveApiCredentials(apiCredentials);
+  }, [apiCredentials, credentialsLoaded]);
 
   const dirty = React.useMemo(() => {
     return (
@@ -241,6 +253,57 @@ export default function SettingsPage() {
                   {toast.text}
                 </output>
               )}
+            </div>
+          </section>
+
+          <section
+            aria-label="大模型 API"
+            className="rounded-card border border-border-subtle bg-surface-01 p-s-4"
+            data-testid="settings-api-credentials"
+          >
+            <header className="pb-s-3">
+              <span className="font-display text-lg text-ink-primary">大模型 API</span>
+              <p className="mt-s-1 text-xs text-ink-muted">
+                统一用于单张洗图和套图生成，输入后自动仅保存在当前浏览器中。
+              </p>
+            </header>
+
+            <div className="grid grid-cols-1 gap-s-4 md:grid-cols-2">
+              <label className={FIELD_LABEL_CLS} htmlFor="settings-lingke-api-key">
+                <span className={FIELD_HEAD_CLS}>灵客 AI API Key</span>
+                <input
+                  id="settings-lingke-api-key"
+                  data-testid="settings-lingke-api-key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiCredentials.lingkeApiKey}
+                  onChange={(event) => {
+                    const lingkeApiKey = event.currentTarget.value;
+                    setApiCredentials((current) => ({ ...current, lingkeApiKey }));
+                  }}
+                  placeholder="用于灵客 IMG-2 主图生成"
+                  className={FIELD_INPUT_CLS}
+                />
+              </label>
+
+              <label className={FIELD_LABEL_CLS} htmlFor="settings-mimo-api-key">
+                <span className={FIELD_HEAD_CLS}>小米 MiMo API Key</span>
+                <input
+                  id="settings-mimo-api-key"
+                  data-testid="settings-mimo-api-key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiCredentials.mimoApiKey}
+                  onChange={(event) => {
+                    const mimoApiKey = event.currentTarget.value;
+                    setApiCredentials((current) => ({ ...current, mimoApiKey }));
+                  }}
+                  placeholder="用于多角度识别和卖点提取"
+                  className={FIELD_INPUT_CLS}
+                />
+              </label>
             </div>
           </section>
 

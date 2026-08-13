@@ -7,6 +7,10 @@ import { routing } from './app/i18n/routing';
 const intlMiddleware = createMiddleware(routing);
 
 const BARE_ROOT_PATHS = new Set(['/', '/zh', '/en']);
+// These standalone workbench routes use the default Chinese locale in the
+// public URL. Handling them as an internal rewrite avoids next-intl's
+// as-needed prefix redirect loop in the local desktop browser.
+const DIRECT_LOCALE_PAGES = new Set(['main-set', 'detail-set']);
 const SUPPORTED_LOCALES = ['zh', 'en'] as const;
 const DEFAULT_LOCALE = 'zh';
 const API_BASE =
@@ -44,6 +48,15 @@ function rewriteUrl(request: NextRequest, locale: string, page: string): NextRes
 
 export default async function middleware(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
+
+  if (/^\/(?:zh|en)\/(?:main-set|detail-set)\/?$/.test(pathname)) {
+    return NextResponse.next();
+  }
+
+  const directPage = pathname.replace(/^\//, '').replace(/\/$/, '');
+  if (DIRECT_LOCALE_PAGES.has(directPage)) {
+    return rewriteUrl(request, resolveLocale(request), directPage);
+  }
 
   if (!BARE_ROOT_PATHS.has(pathname)) {
     return intlMiddleware(request);

@@ -56,7 +56,7 @@ _LINKAI_BASE_URL = "https://api.lk888.ai/api"
 _MODEL = "gpt-image-2"
 _MAX_RUNNING_JOBS = 2
 
-MvpJobStatus = Literal["queued", "running", "succeeded", "failed"]
+MvpJobStatus = Literal["queued", "running", "paused", "succeeded", "partial", "failed"]
 MvpOcrStatus = Literal["pending", "ready", "empty", "unavailable"]
 MvpTextMode = Literal["template", "ai"]
 
@@ -97,6 +97,9 @@ class _MvpJob:
     text_retry_count: int = 0
     quality_scores: list[ImageQualityResult] = field(default_factory=list)
     error_message: str | None = None
+    pause_requested: bool = False
+    resolution: str = "2K"
+    quality: str = "medium"
 
 
 class MvpStyleRecommendationOut(BaseModel):
@@ -273,7 +276,7 @@ def _job_out(job: _MvpJob) -> MvpJobOut:
         ),
         archive_url=(
             f"/api/mvp/jobs/{job.job_id}/archive"
-            if job.status == "succeeded" and job.output_paths
+            if job.output_paths
             else None
         ),
         error_message=job.error_message,
@@ -337,6 +340,9 @@ def _persist_job(job: _MvpJob) -> None:
         "text_retry_count": job.text_retry_count,
         "quality_scores": [_quality_payload(score) for score in job.quality_scores],
         "error_message": job.error_message,
+        "pause_requested": job.pause_requested,
+        "resolution": job.resolution,
+        "quality": job.quality,
     }
     metadata_path = job.source_path.parent / "job.json"
     temporary_path = metadata_path.with_suffix(".json.tmp")
@@ -394,10 +400,10 @@ def _load_job(job_id: str) -> _MvpJob | None:
         if (score := _load_quality(value)) is not None
     ]
     status = str(payload.get("status", "failed"))
-    if status not in {"queued", "running", "succeeded", "failed"}:
+    if status not in {"queued", "running", "paused", "succeeded", "partial", "failed"}:
         status = "failed"
     error_message = payload.get("error_message")
-    if status in {"queued", "running"}:
+    if status in {"queued", "running", "paused"}:
         status = "failed"
         error_message = "服务曾在生成过程中重启，请使用已保存的设置重新生成"
 
@@ -449,6 +455,9 @@ def _load_job(job_id: str) -> _MvpJob | None:
         text_retry_count=int(payload.get("text_retry_count", 0)),
         quality_scores=quality_scores,
         error_message=str(error_message) if error_message else None,
+        pause_requested=False,
+        resolution=str(payload.get("resolution", "2K")),
+        quality=str(payload.get("quality", "medium")),
     )
     _JOBS[job_id] = job
     return job
@@ -1180,7 +1189,14 @@ async def _run_job(
                 resolution=resolution,
             )
 
-            for index in range(count):
+            for index in range(len(job.output_paths), count):
+                while job.pause_requested:
+                    job.status = "paused"
+                    job.stage = "paused"
+                    job.stage_label = "已暂停，继续后生成剩余图片"
+                    _persist_job(job)
+                    await asyncio.sleep(0.25)
+                job.status = "running"
                 item_number = index + 1
                 item_start = 32 + int(56 * index / count)
                 item_end = 32 + int(56 * item_number / count)
@@ -1334,7 +1350,7 @@ async def _run_job(
             job.stage_label = "生成完成"
             job.status = "succeeded"
     except Exception as exc:  # noqa: BLE001 - converted into a safe job error
-        job.status = "failed"
+        job.status = "partial" if job.output_paths else "failed"
         job.stage = "failed"
         job.stage_label = "生成失败"
         job.error_message = _friendly_error(exc)
@@ -1456,6 +1472,8 @@ async def create_mvp_generation(
         text_accent_color="#e5483f",
         text_panel_opacity=82,
         ai_text_retry=ai_text_retry,
+        resolution=clean_resolution,
+        quality=clean_quality,
     )
     _JOBS[job_id] = job
     _persist_job(job)
@@ -1492,6 +1510,71 @@ def get_mvp_job(job_id: str) -> MvpJobOut:
     job = _get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="生成任务不存在或服务已重启")
+    return _job_out(job)
+
+
+@router.post("/jobs/{job_id}/pause", response_model=MvpJobOut)
+def pause_mvp_job(job_id: str) -> MvpJobOut:
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="生成任务不存在")
+    if job.status not in {"queued", "running", "paused"}:
+        raise HTTPException(status_code=409, detail="当前任务不能暂停")
+    job.pause_requested = True
+    job.status = "paused"
+    job.stage = "paused"
+    job.stage_label = "已请求暂停，正在收尾已开始的生成"
+    _persist_job(job)
+    return _job_out(job)
+
+
+@router.post("/jobs/{job_id}/resume", response_model=MvpJobOut)
+def resume_mvp_job(job_id: str) -> MvpJobOut:
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="生成任务不存在")
+    if not job.pause_requested or job_id not in _TASKS:
+        raise HTTPException(status_code=409, detail="该任务没有可继续的后台生成")
+    job.pause_requested = False
+    job.status = "running"
+    job.stage_label = "正在继续生成"
+    _persist_job(job)
+    return _job_out(job)
+
+
+@router.post("/jobs/{job_id}/retry-failed", response_model=MvpJobOut, status_code=202)
+async def retry_failed_mvp_outputs(
+    job_id: str,
+    api_key: Annotated[str, Form(description="LingkeAI API Key")],
+) -> MvpJobOut:
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="生成任务不存在")
+    if job_id in _TASKS:
+        raise HTTPException(status_code=409, detail="任务仍在生成中")
+    if len(job.output_paths) >= job.count:
+        raise HTTPException(status_code=409, detail="没有需要重试的失败项")
+    clean_key = _normalise_api_key(api_key)
+    if len(clean_key) < 8 or len(clean_key) > 512:
+        raise HTTPException(status_code=422, detail="请输入有效的灵客 AI Key")
+    job.error_message = None
+    job.pause_requested = False
+    job.status = "queued"
+    image_bytes = job.source_path.read_bytes()
+    task = asyncio.create_task(
+        _run_job(
+            job,
+            api_key=clean_key,
+            image_bytes=image_bytes,
+            resolution=job.resolution,
+            quality=job.quality,
+            count=job.count,
+            confirmed_texts=job.recognized_texts,
+        )
+    )
+    _TASKS[job_id] = task
+    task.add_done_callback(lambda _task: _TASKS.pop(job_id, None))
+    _persist_job(job)
     return _job_out(job)
 
 
@@ -1644,6 +1727,17 @@ def download_mvp_archive(job_id: str) -> FileResponse:
         metadata_path = job.source_path.parent / "job.json"
         if metadata_path.is_file():
             archive.write(metadata_path, arcname="job.json")
+        archive.writestr(
+            "failed-items.json",
+            json.dumps(
+                [
+                    {"index": index, "error": job.error_message or "未完成"}
+                    for index in range(len(job.output_paths) + 1, job.count + 1)
+                ],
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
     return FileResponse(
         archive_path,
         media_type="application/zip",

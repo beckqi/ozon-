@@ -28,6 +28,7 @@ from apps.api.routes.mvp import router as mvp_router
 from apps.api.routes.onboarding import router as onboarding_router
 from apps.api.routes.providers import router as providers_router
 from apps.api.routes.queue import router as queue_router
+from apps.api.routes.set_generation import router as set_generation_router
 from apps.api.routes.settings import router as settings_router
 from apps.api.routes.source_images import router as source_images_router
 from apps.api.routes.templates import router as templates_router
@@ -114,7 +115,12 @@ app = FastAPI(
 # CORS
 # ---------------------------------------------------------------------------
 _origins_raw = os.environ.get("CORS_ALLOW_ORIGINS", "http://localhost:3000")
-_origins = [o.strip() for o in _origins_raw.split(",") if o.strip()]
+_local_dev_origins = ["http://localhost:3068", "http://127.0.0.1:3068"]
+_origins = list(
+    dict.fromkeys(
+        [o.strip() for o in _origins_raw.split(",") if o.strip()] + _local_dev_origins
+    )
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -145,4 +151,5 @@ app.include_router(queue_router)
 app.include_router(providers_router)
 app.include_router(onboarding_router)
 app.include_router(settings_router)
+app.include_router(set_generation_router)
 app.include_router(templates_router)

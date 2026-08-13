@@ -109,6 +109,11 @@ class GenerationJobsRouteTest(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
+        self.client.close()
+        if db_mod._engine is not None:
+            db_mod._engine.dispose()
+        db_mod._engine = None
+        db_mod._SessionLocal = None
         self.tmp.cleanup()
         if self.previous_database_url is None:
             os.environ.pop("DATABASE_URL", None)
@@ -122,8 +127,6 @@ class GenerationJobsRouteTest(unittest.TestCase):
             os.environ.pop("VISKIT_BOOTSTRAP_WORKSPACE", None)
         else:
             os.environ["VISKIT_BOOTSTRAP_WORKSPACE"] = self.previous_bootstrap_workspace
-        db_mod._engine = None
-        db_mod._SessionLocal = None
 
     def test_list_generation_jobs_returns_recent_records_with_outputs(self) -> None:
         response = self.client.get("/api/generation/jobs")

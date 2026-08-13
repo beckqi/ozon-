@@ -1,14 +1,11 @@
 import {
-  ChartLine,
-  FolderOpen,
-  Image,
-  LayoutDashboard,
-  ListTodo,
+  GalleryVerticalEnd,
+  History,
+  Images,
   type LucideIcon,
-  PencilLine,
+  PanelsTopLeft,
   ScanLine,
   Settings,
-  Sparkles,
 } from 'lucide-react';
 
 export interface NavItem {
@@ -17,6 +14,8 @@ export interface NavItem {
   href: string;
   icon: LucideIcon;
   enabled: boolean;
+  label?: string;
+  group?: 'create' | 'manage';
   comingInEpic?: number;
 }
 
@@ -27,59 +26,48 @@ export interface NavItem {
  */
 export const SIDEBAR_NAV_ITEMS: readonly NavItem[] = [
   {
-    id: 'dashboard',
-    labelKey: 'sidebar.dashboard',
-    href: '/dashboard',
-    icon: LayoutDashboard,
-    enabled: true,
-  },
-  {
     id: 'mvp',
     labelKey: 'sidebar.mvp',
     href: '/mvp',
     icon: ScanLine,
+    label: '单张洗图',
+    group: 'create',
     enabled: true,
   },
   {
-    id: 'catalog',
-    labelKey: 'sidebar.catalog',
-    href: '/catalog',
-    icon: FolderOpen,
+    id: 'mainSet',
+    labelKey: 'sidebar.mainSet',
+    href: '/main-set',
+    icon: Images,
+    label: '主图套图',
+    group: 'create',
     enabled: true,
   },
   {
-    id: 'newKit',
-    labelKey: 'sidebar.newKit',
-    href: '/new-kit',
-    icon: Sparkles,
-    enabled: true,
-  },
-  {
-    id: 'templates',
-    labelKey: 'sidebar.templates',
-    href: '/templates',
-    icon: Image,
+    id: 'detailSet',
+    labelKey: 'sidebar.detailSet',
+    href: '/detail-set',
+    icon: PanelsTopLeft,
+    label: '详情页套图',
+    group: 'create',
     enabled: true,
   },
   {
     id: 'queue',
     labelKey: 'sidebar.queue',
     href: '/queue',
-    icon: ListTodo,
+    icon: History,
+    label: '生成记录',
+    group: 'manage',
     enabled: true,
   },
   {
-    id: 'editor',
-    labelKey: 'sidebar.editor',
-    href: '/editor',
-    icon: PencilLine,
-    enabled: true,
-  },
-  {
-    id: 'providers',
-    labelKey: 'sidebar.providers',
-    href: '/providers',
-    icon: ChartLine,
+    id: 'catalog',
+    labelKey: 'sidebar.catalog',
+    href: '/catalog',
+    icon: GalleryVerticalEnd,
+    label: '作品库',
+    group: 'manage',
     enabled: true,
   },
   {
@@ -87,6 +75,8 @@ export const SIDEBAR_NAV_ITEMS: readonly NavItem[] = [
     labelKey: 'sidebar.settings',
     href: '/settings',
     icon: Settings,
+    label: '设置',
+    group: 'manage',
     enabled: true,
   },
 ];

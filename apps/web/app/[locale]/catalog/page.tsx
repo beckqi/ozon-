@@ -29,7 +29,8 @@ import type {
   CatalogSortOrder,
 } from '@/hooks/use-kits-catalog';
 import type { KitListItem } from '@/hooks/use-recent-kits';
-import { encodeKitSlotImageId } from '@/lib/api/images';
+import { encodeKitSlotImageId, resolveApiImageSrc } from '@/lib/api/images';
+import { imageIdForCatalogItem, normalizeKitThumbs } from '@/lib/kits/images';
 import { cn } from '@/lib/utils';
 
 const PAGE_SIZE = 24;
@@ -198,7 +199,18 @@ export default function CatalogPage() {
   );
   const onKitClick = onRowClick;
   const handleImageClick = React.useCallback((kit: KitListItem, imageIndex: number) => {
-    setImagePreview({ kitId: kit.id, imageIndex });
+    const thumbs = normalizeKitThumbs(kit.thumbs);
+    const src = thumbs[imageIndex];
+    if (!src) return;
+    const resolvedSrc = resolveApiImageSrc(src);
+    if (!resolvedSrc) return;
+    const imageId = imageIdForCatalogItem(kit, imageIndex);
+    const a = document.createElement('a');
+    a.href = resolvedSrc;
+    a.download = `${kit.sku}-${imageId}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }, []);
   const handleDeleteImage = React.useCallback(
     (kit: KitListItem, imageId: string) => {
