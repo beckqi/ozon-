@@ -9,13 +9,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from apps.api.lib import secrets_store
+from apps.api.lib.auth import COOKIE_NAME, AuthSettings, verify_session
 from apps.api.lib.db import migrate_from_env
 from apps.api.lib.generation_jobs import mark_stale_generation_jobs_interrupted
 from apps.api.routes.assets import router as assets_router
+from apps.api.routes.auth import router as auth_router
 from apps.api.routes.copywriter import router as copywriter_router
 from apps.api.routes.extract import router as extract_router
 from apps.api.routes.generation_jobs import router as generation_jobs_router
@@ -81,6 +84,8 @@ def _bootstrap_config_if_missing(path: Path) -> None:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Viskit API starting; config_path=%s", _config_path)
     _bootstrap_config_if_missing(_config_path)
+    app.state.auth_settings = AuthSettings.from_env()
+    app.state.auth_settings.validate_for_startup()
     migrate_from_env()
     mark_stale_generation_jobs_interrupted()
     injected = secrets_store.load_into_env()
@@ -122,6 +127,20 @@ _origins = list(
     )
 )
 
+
+@app.middleware("http")
+async def require_workspace_login(request: Request, call_next):  # type: ignore[no-untyped-def]
+    """Keep paid provider endpoints private when self-hosted auth is enabled."""
+    settings: AuthSettings = getattr(request.app.state, "auth_settings", AuthSettings.from_env())
+    path = request.url.path
+    public_paths = {
+        "/health", "/api/auth/status", "/api/auth/login", "/api/auth/register", "/api/auth/logout",
+    }
+    if settings.enabled and request.method != "OPTIONS" and path not in public_paths:
+        if not verify_session(request.cookies.get(COOKIE_NAME), settings):
+            return JSONResponse(status_code=401, content={"detail": "请先登录"})
+    return await call_next(request)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -134,6 +153,7 @@ app.add_middleware(
 # Routes
 # ---------------------------------------------------------------------------
 app.include_router(health_router)
+app.include_router(auth_router)
 app.include_router(copywriter_router)
 app.include_router(images_router)
 app.include_router(source_images_router)

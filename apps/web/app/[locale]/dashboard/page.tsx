@@ -1,6 +1,6 @@
 'use client';
 
-import { Plus, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { useLocale, useTranslations } from 'next-intl';
 import { useRouter } from 'next/navigation';
 import * as React from 'react';
@@ -56,11 +56,6 @@ export default function DashboardPage() {
     void queue.refetch();
   }, [kits, metrics, queue]);
 
-  const onCreateKit = React.useCallback(
-    () => router.push(`${localePrefix}/new-kit`),
-    [localePrefix, router]
-  );
-
   return (
     <div className="grid h-screen grid-cols-[240px_1fr] grid-rows-[64px_1fr] overflow-hidden bg-ink-base">
       <div className="row-span-2">
@@ -97,10 +92,6 @@ export default function DashboardPage() {
                 className={isRefreshing ? 'h-4 w-4 animate-spin' : 'h-4 w-4'}
               />
               <span>{t('refresh_button')}</span>
-            </Button>
-            <Button type="button" onClick={onCreateKit}>
-              <Plus aria-hidden="true" className="h-4 w-4" />
-              <span>{t('new_kit_button')}</span>
             </Button>
           </div>
         </section>
