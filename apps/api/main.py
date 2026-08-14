@@ -26,6 +26,7 @@ from apps.api.routes.generation_plan import router as generation_plan_router
 from apps.api.routes.health import router as health_router
 from apps.api.routes.images import router as images_router
 from apps.api.routes.kits import router as kits_router
+from apps.api.routes.localization import router as localization_router
 from apps.api.routes.metrics import router as metrics_router
 from apps.api.routes.mvp import router as mvp_router
 from apps.api.routes.onboarding import router as onboarding_router
@@ -157,6 +158,7 @@ app.include_router(auth_router)
 app.include_router(copywriter_router)
 app.include_router(images_router)
 app.include_router(source_images_router)
+app.include_router(localization_router)
 app.include_router(generation_plan_router)
 app.include_router(generation_jobs_router)
 app.include_router(assets_router)

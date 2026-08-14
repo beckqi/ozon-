@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import re
@@ -63,6 +64,21 @@ class SourceImageOut(BaseModel):
     mime_type: str
     size_bytes: int
     sha256: str
+
+
+class SourceImageOcrBoxOut(BaseModel):
+    x: int
+    y: int
+    w: int
+    h: int
+    text: str
+    confidence: float
+
+
+class SourceImageOcrOut(BaseModel):
+    boxes: list[SourceImageOcrBoxOut]
+    available: bool = True
+    unavailable_reason: str | None = None
 
 
 class SourceImageImportIn(BaseModel):
@@ -195,3 +211,45 @@ def get_source_image(
     if not path.is_file():
         raise HTTPException(status_code=404, detail="source image file missing")
     return FileResponse(path, media_type=str(row.mime_type), headers={"Cache-Control": "no-store"})
+
+
+@router.post("/{source_image_ref}/ocr", response_model=SourceImageOcrOut)
+async def ocr_source_image(
+    source_image_ref: str,
+    session: Annotated[Session, Depends(get_session)],
+) -> SourceImageOcrOut:
+    """Recognise copy in a newly-uploaded source image before generation."""
+    row = session.execute(
+        text("SELECT storage_path FROM source_images WHERE id = :id"),
+        {"id": source_image_ref},
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="source image not found")
+    try:
+        path = require_within(resolve_stored_path(str(row.storage_path)), source_image_dir())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="source image not found") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="source image file missing")
+
+    from services.editor.ocr import OcrUnavailableError, detect_text_boxes
+
+    try:
+        boxes = await asyncio.to_thread(detect_text_boxes, path.read_bytes())
+    except OcrUnavailableError:
+        return SourceImageOcrOut(
+            boxes=[], available=False, unavailable_reason="paddleocr is not installed"
+        )
+    return SourceImageOcrOut(
+        boxes=[
+            SourceImageOcrBoxOut(
+                x=box.x,
+                y=box.y,
+                w=box.w,
+                h=box.h,
+                text=box.text,
+                confidence=box.confidence,
+            )
+            for box in boxes
+        ]
+    )
